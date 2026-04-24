@@ -10,6 +10,10 @@ import {
   Stream,
   Types,
 } from "effect";
+import * as SchemaIssue from "effect/SchemaIssue";
+import { homedir } from "node:os";
+import { platform } from "node:process";
+import * as nodePath from "node:path";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexSchema from "effect-codex-app-server/schema";
@@ -36,6 +40,7 @@ import packageJson from "../../../package.json" with { type: "json" };
 
 const PROVIDER = "codex" as const;
 const PROVIDER_PROBE_TIMEOUT_MS = 8_000;
+const formatSchemaIssue = SchemaIssue.makeFormatterDefault();
 const CODEX_PRESENTATION = {
   displayName: "Codex",
   showInteractionModeToggle: true,
@@ -55,6 +60,15 @@ const REASONING_EFFORT_LABELS: Record<CodexSchema.V2ModelListResponse__Reasoning
   medium: "Medium",
   high: "High",
   xhigh: "Extra High",
+};
+const REASONING_EFFORTS = new Set(Object.keys(REASONING_EFFORT_LABELS));
+
+type CodexModelCapabilityMetadata = {
+  readonly supportedReasoningEfforts: ReadonlyArray<{
+    readonly reasoningEffort: CodexSchema.V2ModelListResponse__ReasoningEffort;
+  }>;
+  readonly defaultReasoningEffort?: CodexSchema.V2ModelListResponse__ReasoningEffort;
+  readonly additionalSpeedTiers?: ReadonlyArray<string>;
 };
 
 function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["account"]) {
@@ -90,9 +104,7 @@ function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["accoun
   }
 }
 
-function mapCodexModelCapabilities(
-  model: CodexSchema.V2ModelListResponse__Model,
-): ModelCapabilities {
+function mapCodexModelCapabilities(model: CodexModelCapabilityMetadata): ModelCapabilities {
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
     reasoningEffort === model.defaultReasoningEffort
       ? {
@@ -133,22 +145,84 @@ function mapCodexModelCapabilities(
   });
 }
 
-const toDisplayName = (model: CodexSchema.V2ModelListResponse__Model): string => {
-  // Capitalize 'gpt' to 'GPT-' and capitalize any letter following a dash
-  return model.displayName
-    .replace(/^gpt/i, "GPT") // Handle start with 'gpt' or 'GPT'
-    .replace(/-([a-z])/g, (_, c) => "-" + c.toUpperCase());
-};
+const toCompatibleDisplayName = (displayName: string): string =>
+  displayName.replace(/^gpt/i, "GPT").replace(/-([a-z])/g, (_, c) => "-" + c.toUpperCase());
 
-function parseCodexModelListResponse(
-  response: CodexSchema.V2ModelListResponse,
-): ReadonlyArray<ServerProviderModel> {
-  return response.data.map((model) => ({
-    slug: model.model,
-    name: toDisplayName(model),
-    isCustom: false,
-    capabilities: mapCodexModelCapabilities(model),
-  }));
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === "object" && value !== null;
+}
+
+function isCodexReasoningEffort(
+  value: unknown,
+): value is CodexSchema.V2ModelListResponse__ReasoningEffort {
+  return typeof value === "string" && REASONING_EFFORTS.has(value);
+}
+
+function parseCompatibleReasoningEfforts(
+  value: unknown,
+): ReadonlyArray<{ readonly reasoningEffort: CodexSchema.V2ModelListResponse__ReasoningEffort }> {
+  if (!Array.isArray(value)) {
+    return [];
+  }
+
+  return value.flatMap((entry) => {
+    if (!isRecord(entry) || !isCodexReasoningEffort(entry.reasoningEffort)) {
+      return [];
+    }
+    return [{ reasoningEffort: entry.reasoningEffort }];
+  });
+}
+
+function parseCompatibleAdditionalSpeedTiers(value: unknown): ReadonlyArray<string> | undefined {
+  if (!Array.isArray(value)) {
+    return undefined;
+  }
+  return value.filter((entry): entry is string => typeof entry === "string");
+}
+
+export function parseCompatibleCodexModelListResponse(response: unknown): {
+  readonly models: ReadonlyArray<ServerProviderModel>;
+  readonly nextCursor: string | null | undefined;
+} {
+  if (!isRecord(response) || !Array.isArray(response.data)) {
+    return { models: [], nextCursor: undefined };
+  }
+
+  const models = response.data.flatMap((entry) => {
+    if (!isRecord(entry) || typeof entry.model !== "string" || entry.model.length === 0) {
+      return [];
+    }
+
+    const displayName =
+      typeof entry.displayName === "string" && entry.displayName.length > 0
+        ? entry.displayName
+        : entry.model;
+    const defaultReasoningEffort = isCodexReasoningEffort(entry.defaultReasoningEffort)
+      ? entry.defaultReasoningEffort
+      : undefined;
+    const capabilityMetadata: Types.Mutable<CodexModelCapabilityMetadata> = {
+      supportedReasoningEfforts: parseCompatibleReasoningEfforts(entry.supportedReasoningEfforts),
+    };
+    if (defaultReasoningEffort) {
+      capabilityMetadata.defaultReasoningEffort = defaultReasoningEffort;
+    }
+    const additionalSpeedTiers = parseCompatibleAdditionalSpeedTiers(entry.additionalSpeedTiers);
+    if (additionalSpeedTiers) {
+      capabilityMetadata.additionalSpeedTiers = additionalSpeedTiers;
+    }
+
+    return [
+      {
+        slug: entry.model,
+        name: toCompatibleDisplayName(displayName),
+        isCustom: false,
+        capabilities: mapCodexModelCapabilities(capabilityMetadata),
+      },
+    ];
+  });
+
+  const nextCursor = typeof response.nextCursor === "string" ? response.nextCursor : undefined;
+  return { models, nextCursor };
 }
 
 function appendCustomCodexModels(
@@ -221,19 +295,41 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
   let cursor: string | null | undefined = undefined;
 
   do {
-    const response: CodexSchema.V2ModelListResponse = yield* client.request(
-      "model/list",
-      cursor ? { cursor } : {},
-    );
-    models.push(...parseCodexModelListResponse(response));
-    cursor = response.nextCursor;
+    const response = yield* client.raw.request("model/list", cursor ? { cursor } : {});
+    const parsed = parseCompatibleCodexModelListResponse(response);
+    models.push(...parsed.models);
+    cursor = parsed.nextCursor;
   } while (cursor);
 
   return models;
 });
 
-export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
+type CodexInitializeParams = CodexSchema.V1InitializeParams & {
+  readonly codexHome: string;
+};
+
+function resolveCodexHome(homePath?: string): string {
+  return nodePath.resolve(homePath ? expandHomePath(homePath) : nodePath.join(homedir(), ".codex"));
+}
+
+function codexPlatformFamily(): string {
+  return platform === "win32" ? "windows" : "unix";
+}
+
+function codexPlatformOs(): string {
+  switch (platform) {
+    case "win32":
+      return "windows";
+    case "darwin":
+      return "macos";
+    default:
+      return platform;
+  }
+}
+
+export function buildCodexInitializeParams(homePath?: string): CodexInitializeParams {
   return {
+    codexHome: resolveCodexHome(homePath),
     clientInfo: {
       name: "t3code_desktop",
       title: "T3 Code Desktop",
@@ -243,6 +339,49 @@ export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
       experimentalApi: true,
     },
   };
+}
+
+export function initializeCodexAppServer(
+  client: CodexClient.CodexAppServerClientShape,
+  homePath?: string,
+) {
+  const initializeParams = buildCodexInitializeParams(homePath);
+  return client.raw.request("initialize", initializeParams).pipe(
+    Effect.flatMap((response) =>
+      Schema.decodeUnknownEffect(CodexSchema.V1InitializeResponse)({
+        ...(typeof response === "object" && response !== null ? response : {}),
+        codexHome:
+          typeof response === "object" &&
+          response !== null &&
+          "codexHome" in response &&
+          typeof response.codexHome === "string"
+            ? response.codexHome
+            : initializeParams.codexHome,
+        platformFamily:
+          typeof response === "object" &&
+          response !== null &&
+          "platformFamily" in response &&
+          typeof response.platformFamily === "string"
+            ? response.platformFamily
+            : codexPlatformFamily(),
+        platformOs:
+          typeof response === "object" &&
+          response !== null &&
+          "platformOs" in response &&
+          typeof response.platformOs === "string"
+            ? response.platformOs
+            : codexPlatformOs(),
+      }),
+    ),
+    Effect.mapError((cause) =>
+      cause instanceof Schema.SchemaError
+        ? new CodexErrors.CodexAppServerProtocolParseError({
+            detail: `Invalid initialize response payload: ${formatSchemaIssue(cause.issue)}`,
+            cause,
+          })
+        : cause,
+    ),
+  );
 }
 
 const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
@@ -263,16 +402,7 @@ const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(fun
     Effect.provide(clientContext),
   );
 
-  const initialize = yield* client.request("initialize", {
-    clientInfo: {
-      name: "t3code_desktop",
-      title: "T3 Code Desktop",
-      version: "0.1.0",
-    },
-    capabilities: {
-      experimentalApi: true,
-    },
-  });
+  const initialize = yield* initializeCodexAppServer(client, input.homePath);
   yield* client.notify("initialized", undefined);
 
   // Extract the version string after the first '/' in userAgent, up to the next space or the end

@@ -10,6 +10,7 @@ import {
   CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
+import { buildCodexInitializeParams, initializeCodexAppServer } from "./CodexProvider.ts";
 import {
   buildTurnStartParams,
   isRecoverableThreadResumeError,
@@ -39,6 +40,45 @@ function makeThreadOpenResponse(
   } as unknown as CodexRpc.ClientRequestResponsesByMethod["thread/start"];
 }
 
+describe("buildCodexInitializeParams", () => {
+  it("includes codexHome for current Codex app-server binaries", () => {
+    const params = buildCodexInitializeParams("~/.codex-test");
+
+    assert.equal(typeof params.codexHome, "string");
+    assert.match(params.codexHome, /[\\/]?\.codex-test$/);
+    assert.equal(params.clientInfo.name, "t3code_desktop");
+    assert.equal(params.capabilities?.experimentalApi, true);
+  });
+
+  it("fills codexHome when older app-server responses omit it", async () => {
+    const requests: Array<{ method: string; payload: unknown }> = [];
+    const client = {
+      raw: {
+        request: (method: string, payload: unknown) => {
+          requests.push({ method, payload });
+          return Effect.succeed({
+            userAgent: "codex/test",
+          });
+        },
+      },
+    };
+
+    const response = await Effect.runPromise(
+      initializeCodexAppServer(client as never, "~/.codex-test"),
+    );
+
+    assert.equal(response.codexHome, buildCodexInitializeParams("~/.codex-test").codexHome);
+    assert.equal(typeof response.platformFamily, "string");
+    assert.equal(typeof response.platformOs, "string");
+    assert.deepStrictEqual(requests, [
+      {
+        method: "initialize",
+        payload: buildCodexInitializeParams("~/.codex-test"),
+      },
+    ]);
+  });
+});
+
 describe("buildTurnStartParams", () => {
   it("includes plan collaboration mode when requested", () => {
     const params = Effect.runSync(
@@ -66,6 +106,7 @@ describe("buildTurnStartParams", () => {
       ],
       model: "gpt-5.3-codex",
       effort: "medium",
+      approvalsReviewer: "user",
       collaborationMode: {
         mode: "plan",
         settings: {
@@ -111,6 +152,7 @@ describe("buildTurnStartParams", () => {
         },
       ],
       model: "gpt-5.3-codex",
+      approvalsReviewer: "user",
       collaborationMode: {
         mode: "default",
         settings: {
@@ -143,6 +185,7 @@ describe("buildTurnStartParams", () => {
           text: "Review",
         },
       ],
+      approvalsReviewer: "user",
     });
   });
 });
@@ -199,20 +242,22 @@ describe("openCodexThread", () => {
     const calls: Array<{ method: "thread/start" | "thread/resume"; payload: unknown }> = [];
     const started = makeThreadOpenResponse("fresh-thread");
     const client = {
-      request: <M extends "thread/start" | "thread/resume">(
-        method: M,
-        payload: CodexRpc.ClientRequestParamsByMethod[M],
-      ) => {
-        calls.push({ method, payload });
-        if (method === "thread/resume") {
-          return Effect.fail(
-            new CodexErrors.CodexAppServerRequestError({
-              code: -32603,
-              errorMessage: "thread not found",
-            }),
-          );
-        }
-        return Effect.succeed(started as CodexRpc.ClientRequestResponsesByMethod[M]);
+      raw: {
+        request: <M extends "thread/start" | "thread/resume">(
+          method: M,
+          payload: CodexRpc.ClientRequestParamsByMethod[M],
+        ) => {
+          calls.push({ method, payload });
+          if (method === "thread/resume") {
+            return Effect.fail(
+              new CodexErrors.CodexAppServerRequestError({
+                code: -32603,
+                errorMessage: "thread not found",
+              }),
+            );
+          }
+          return Effect.succeed(started);
+        },
       },
     };
 
@@ -237,21 +282,21 @@ describe("openCodexThread", () => {
 
   it("propagates non-recoverable resume failures", async () => {
     const client = {
-      request: <M extends "thread/start" | "thread/resume">(
-        method: M,
-        _payload: CodexRpc.ClientRequestParamsByMethod[M],
-      ) => {
-        if (method === "thread/resume") {
-          return Effect.fail(
-            new CodexErrors.CodexAppServerRequestError({
-              code: -32603,
-              errorMessage: "timed out waiting for server",
-            }),
-          );
-        }
-        return Effect.succeed(
-          makeThreadOpenResponse("fresh-thread") as CodexRpc.ClientRequestResponsesByMethod[M],
-        );
+      raw: {
+        request: <M extends "thread/start" | "thread/resume">(
+          method: M,
+          _payload: CodexRpc.ClientRequestParamsByMethod[M],
+        ) => {
+          if (method === "thread/resume") {
+            return Effect.fail(
+              new CodexErrors.CodexAppServerRequestError({
+                code: -32603,
+                errorMessage: "timed out waiting for server",
+              }),
+            );
+          }
+          return Effect.succeed(makeThreadOpenResponse("fresh-thread"));
+        },
       },
     };
 
@@ -271,5 +316,32 @@ describe("openCodexThread", () => {
         Schema.is(CodexErrors.CodexAppServerRequestError)(error) &&
         error.errorMessage === "timed out waiting for server",
     );
+  });
+
+  it("fills approvalsReviewer when older app-server responses omit it", async () => {
+    const { approvalsReviewer: _approvalsReviewer, ...legacyResponse } =
+      makeThreadOpenResponse("fresh-thread");
+    const client = {
+      raw: {
+        request: <M extends "thread/start" | "thread/resume">(
+          _method: M,
+          _payload: CodexRpc.ClientRequestParamsByMethod[M],
+        ) => Effect.succeed(legacyResponse),
+      },
+    };
+
+    const opened = await Effect.runPromise(
+      openCodexThread({
+        client,
+        threadId: ThreadId.make("thread-1"),
+        runtimeMode: "full-access",
+        cwd: "/tmp/project",
+        requestedModel: "gpt-5.3-codex",
+        serviceTier: undefined,
+        resumeThreadId: undefined,
+      }),
+    );
+
+    assert.equal(opened.approvalsReviewer, "user");
   });
 });
