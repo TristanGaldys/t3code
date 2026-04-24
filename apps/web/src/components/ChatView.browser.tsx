@@ -3872,6 +3872,99 @@ describe("ChatView timeline estimator parity (full app)", () => {
     }
   });
 
+  it("updates a draft chat bar when selecting Kimi from the model picker", async () => {
+    const mounted = await mountChatView({
+      viewport: DEFAULT_VIEWPORT,
+      snapshot: createSnapshotForTargetUser({
+        targetMessageId: "msg-user-kimi-picker-test" as MessageId,
+        targetText: "kimi picker test",
+      }),
+      configureFixture: (nextFixture) => {
+        nextFixture.serverConfig = {
+          ...nextFixture.serverConfig,
+          providers: [
+            {
+              provider: "codex",
+              enabled: true,
+              installed: true,
+              version: "0.116.0",
+              status: "ready",
+              auth: { status: "authenticated" },
+              checkedAt: NOW_ISO,
+              models: [
+                {
+                  slug: "gpt-5.4",
+                  name: "GPT-5.4",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            },
+            {
+              provider: "kimi",
+              displayName: "Kimi",
+              enabled: true,
+              installed: true,
+              version: "1.38.0",
+              status: "ready",
+              auth: { status: "unknown" },
+              checkedAt: NOW_ISO,
+              models: [
+                {
+                  slug: "kimi-for-coding",
+                  name: "Kimi K2.6",
+                  isCustom: false,
+                  capabilities: createModelCapabilities({ optionDescriptors: [] }),
+                },
+              ],
+              slashCommands: [],
+              skills: [],
+            },
+          ],
+        };
+      },
+    });
+
+    try {
+      const newThreadButton = page.getByTestId("new-thread-button");
+      await expect.element(newThreadButton).toBeInTheDocument();
+      await newThreadButton.click();
+
+      const newThreadPath = await waitForURL(
+        mounted.router,
+        (path) => UUID_ROUTE_RE.test(path),
+        "Route should have changed to a new draft thread UUID.",
+      );
+      const draftId = draftIdFromPath(newThreadPath);
+
+      const trigger = document.querySelector<HTMLElement>(
+        '[data-chat-provider-model-picker="true"]',
+      );
+      expect(trigger).not.toBeNull();
+      trigger!.click();
+
+      await page.getByPlaceholder("Search models...").fill("kimi");
+      await page.getByText("Kimi K2.6").click();
+
+      await vi.waitFor(() => {
+        expect(composerDraftFor(draftId)).toMatchObject({
+          modelSelectionByProvider: {
+            kimi: createModelSelection("kimi", "kimi-for-coding"),
+          },
+          activeProvider: "kimi",
+        });
+        const nextTrigger = document.querySelector<HTMLElement>(
+          '[data-chat-provider-model-picker="true"]',
+        );
+        expect(nextTrigger?.textContent ?? "").toContain("Kimi K2.6");
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("falls back to defaults when no sticky composer settings exist", async () => {
     const mounted = await mountChatView({
       viewport: DEFAULT_VIEWPORT,

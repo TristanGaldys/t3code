@@ -230,6 +230,22 @@ function buildOpenCodeProvider(models: ServerProvider["models"]): ServerProvider
   };
 }
 
+function buildKimiProvider(models: ServerProvider["models"]): ServerProvider {
+  return {
+    provider: "kimi",
+    displayName: "Kimi",
+    enabled: true,
+    installed: true,
+    version: "1.38.0",
+    status: "ready",
+    auth: { status: "unknown" },
+    checkedAt: new Date().toISOString(),
+    models,
+    slashCommands: [],
+    skills: [],
+  };
+}
+
 async function mountPicker(props: {
   provider: ProviderKind;
   model: string;
@@ -379,6 +395,84 @@ describe("ProviderModelPicker", () => {
     }
   });
 
+  it("selects and filters a ready single-model provider from the sidebar without closing", async () => {
+    const providers: ReadonlyArray<ServerProvider> = [
+      ...TEST_PROVIDERS,
+      buildKimiProvider([
+        {
+          slug: "kimi-for-coding",
+          name: "Kimi K2.6",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [],
+          }),
+        },
+      ]),
+    ];
+    const mounted = await mountPicker({
+      provider: "claudeAgent",
+      model: "claude-opus-4-6",
+      lockedProvider: null,
+      providers,
+    });
+
+    try {
+      await page.getByRole("button").click();
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-model-picker-provider="kimi"]')).not.toBeNull();
+      });
+      await page.getByRole("button", { name: "Kimi, new", exact: true }).click();
+
+      await vi.waitFor(() => {
+        expect(getVisibleModelNames()).toEqual(["Kimi K2.6"]);
+      });
+      expect(document.querySelector(".model-picker-list")).not.toBeNull();
+      expect(mounted.onProviderModelChange).toHaveBeenCalledWith("kimi", "kimi-for-coding");
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
+  it("selects a ready single-model provider row after filtering from the sidebar", async () => {
+    const providers: ReadonlyArray<ServerProvider> = [
+      ...TEST_PROVIDERS,
+      buildKimiProvider([
+        {
+          slug: "kimi-for-coding",
+          name: "Kimi K2.6",
+          isCustom: false,
+          capabilities: createModelCapabilities({
+            optionDescriptors: [],
+          }),
+        },
+      ]),
+    ];
+    const mounted = await mountPicker({
+      provider: "claudeAgent",
+      model: "claude-opus-4-6",
+      lockedProvider: null,
+      providers,
+    });
+
+    try {
+      await page.getByRole("button").click();
+
+      await vi.waitFor(() => {
+        expect(document.querySelector('[data-model-picker-provider="kimi"]')).not.toBeNull();
+      });
+      await page.getByRole("button", { name: "Kimi, new", exact: true }).click();
+      await page.getByText("Kimi K2.6").click();
+
+      expect(mounted.onProviderModelChange).toHaveBeenLastCalledWith("kimi", "kimi-for-coding");
+      await vi.waitFor(() => {
+        expect(document.querySelector(".model-picker-list")).toBeNull();
+      });
+    } finally {
+      await mounted.cleanup();
+    }
+  });
+
   it("focuses the search input after selecting a sidebar provider", async () => {
     const mounted = await mountPicker({
       provider: "claudeAgent",
@@ -455,6 +549,7 @@ describe("ProviderModelPicker", () => {
       codex: [{ slug: "gpt-5-codex", name: "GPT-5 Codex" }],
       cursor: [],
       opencode: [],
+      kimi: [],
     } as const;
     const screen = await render(
       <ProviderModelPicker

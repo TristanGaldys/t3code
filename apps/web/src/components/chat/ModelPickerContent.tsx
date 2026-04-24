@@ -42,7 +42,11 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   modelOptionsByProvider: Record<ProviderKind, ReadonlyArray<ModelEsque>>;
   terminalOpen: boolean;
   onRequestClose?: () => void;
-  onProviderModelChange: (provider: ProviderKind, model: string) => void;
+  onProviderModelChange: (
+    provider: ProviderKind,
+    model: string,
+    options?: { close?: boolean },
+  ) => void;
 }) {
   const { keybindings: providedKeybindings, modelOptionsByProvider, onProviderModelChange } = props;
   const [searchQuery, setSearchQuery] = useState("");
@@ -222,14 +226,14 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
   ]);
 
   const handleModelSelect = useCallback(
-    (modelSlug: string, provider: ProviderKind) => {
+    (modelSlug: string, provider: ProviderKind, options?: { close?: boolean }) => {
       const resolvedModel = resolveSelectableModel(
         provider,
         modelSlug,
         modelOptionsByProvider[provider],
       );
       if (resolvedModel) {
-        onProviderModelChange(provider, resolvedModel);
+        onProviderModelChange(provider, resolvedModel, options);
       }
     },
     [modelOptionsByProvider, onProviderModelChange],
@@ -410,6 +414,9 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
           <ModelPickerSidebar
             selectedProvider={selectedProvider}
             onSelectProvider={handleSelectProvider}
+            onSelectProviderModel={(provider, model) =>
+              handleModelSelect(model, provider, { close: false })
+            }
             {...(props.providers && { providers: props.providers })}
           />
         )}
@@ -503,6 +510,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       showNewBadge={isModelPickerNewModel(model.provider, model.slug)}
                       jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                       onToggleFavorite={() => toggleFavorite(model.provider, model.slug)}
+                      onSelectModel={() => handleModelSelect(model.slug, model.provider)}
                     />
                   );
                 })}

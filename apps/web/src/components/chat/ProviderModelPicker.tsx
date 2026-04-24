@@ -65,10 +65,16 @@ export const ProviderModelPicker = memo(function ProviderModelPicker(props: {
     };
   }, [isMenuOpen]);
 
-  const handleProviderModelChange = (provider: ProviderKind, model: string) => {
+  const handleProviderModelChange = (
+    provider: ProviderKind,
+    model: string,
+    options?: { close?: boolean },
+  ) => {
     if (props.disabled) return;
     props.onProviderModelChange(provider, model);
-    setIsMenuOpen(false);
+    if (options?.close !== false) {
+      setIsMenuOpen(false);
+    }
   };
 
   return (

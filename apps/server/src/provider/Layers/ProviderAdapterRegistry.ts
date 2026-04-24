@@ -18,6 +18,7 @@ import {
 import { ClaudeAdapter } from "../Services/ClaudeAdapter.ts";
 import { CodexAdapter } from "../Services/CodexAdapter.ts";
 import { CursorAdapter } from "../Services/CursorAdapter.ts";
+import { KimiAdapter } from "../Services/KimiAdapter.ts";
 import { OpenCodeAdapter } from "../Services/OpenCodeAdapter.ts";
 import { createBuiltInAdapterList } from "../builtInProviderCatalog.ts";
 
@@ -29,6 +30,7 @@ const makeProviderAdapterRegistry = Effect.fn("makeProviderAdapterRegistry")(fun
   options?: ProviderAdapterRegistryLiveOptions,
 ) {
   const cursorAdapterOption = yield* Effect.serviceOption(CursorAdapter);
+  const kimiAdapterOption = yield* Effect.serviceOption(KimiAdapter);
   const adapters =
     options?.adapters !== undefined
       ? options.adapters
@@ -37,6 +39,7 @@ const makeProviderAdapterRegistry = Effect.fn("makeProviderAdapterRegistry")(fun
           claudeAgent: yield* ClaudeAdapter,
           opencode: yield* OpenCodeAdapter,
           ...(cursorAdapterOption._tag === "Some" ? { cursor: cursorAdapterOption.value } : {}),
+          ...(kimiAdapterOption._tag === "Some" ? { kimi: kimiAdapterOption.value } : {}),
         });
   const byProvider = new Map(adapters.map((adapter) => [adapter.provider, adapter]));
 
