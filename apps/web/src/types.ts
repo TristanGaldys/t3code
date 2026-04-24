@@ -15,6 +15,7 @@ import type {
   CheckpointRef,
   ProviderInteractionMode,
   RuntimeMode,
+  ThreadWorkspaceRoot,
 } from "@t3tools/contracts";
 
 export type SessionPhase = "disconnected" | "connecting" | "ready" | "running";
@@ -65,6 +66,8 @@ export interface ProposedPlan {
 
 export interface TurnDiffFileChange {
   path: string;
+  rootId?: string | undefined;
+  rootLabel?: string | undefined;
   kind?: string | undefined;
   additions?: number | undefined;
   deletions?: number | undefined;
@@ -112,6 +115,7 @@ export interface Thread {
   pendingSourceProposedPlan?: OrchestrationLatestTurn["sourceProposedPlan"];
   branch: string | null;
   worktreePath: string | null;
+  attachedWorkspaceRoots?: ThreadWorkspaceRoot[] | undefined;
   turnDiffSummaries: TurnDiffSummary[];
   activities: OrchestrationThreadActivity[];
 }
@@ -131,6 +135,7 @@ export interface ThreadShell {
   updatedAt?: string | undefined;
   branch: string | null;
   worktreePath: string | null;
+  attachedWorkspaceRoots?: ThreadWorkspaceRoot[] | undefined;
 }
 
 export interface ThreadTurnState {
@@ -151,6 +156,7 @@ export interface SidebarThreadSummary {
   latestTurn: OrchestrationLatestTurn | null;
   branch: string | null;
   worktreePath: string | null;
+  attachedWorkspaceRoots?: ThreadWorkspaceRoot[] | undefined;
   latestUserMessageAt: string | null;
   hasPendingApprovals: boolean;
   hasPendingUserInput: boolean;

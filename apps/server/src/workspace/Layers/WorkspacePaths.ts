@@ -3,6 +3,7 @@ import { Effect, FileSystem, Layer, Path } from "effect";
 
 import {
   WorkspacePaths,
+  WorkspaceAttachedRootsInvalidError,
   WorkspacePathOutsideRootError,
   WorkspaceRootCreateFailedError,
   WorkspaceRootNotDirectoryError,
@@ -95,9 +96,42 @@ export const makeWorkspacePaths = Effect.gen(function* () {
       };
     });
 
+  const normalizeAttachedWorkspaceRoots: WorkspacePathsShape["normalizeAttachedWorkspaceRoots"] =
+    Effect.fn("WorkspacePaths.normalizeAttachedWorkspaceRoots")(function* (roots) {
+      if (roots.length > 8) {
+        return yield* new WorkspaceAttachedRootsInvalidError({
+          message: "A thread can attach at most 8 workspace folders.",
+        });
+      }
+
+      const seenPaths = new Set<string>();
+      const normalizedRoots = [];
+      for (const root of roots) {
+        const normalizedPath = yield* normalizeWorkspaceRoot(root.path);
+        const normalizedKey = path.resolve(normalizedPath).toLowerCase();
+        if (seenPaths.has(normalizedKey)) {
+          return yield* new WorkspaceAttachedRootsInvalidError({
+            message: `Duplicate attached workspace folder: ${normalizedPath}`,
+          });
+        }
+        seenPaths.add(normalizedKey);
+
+        const fallbackLabel = path.basename(normalizedPath) || normalizedPath;
+        const label = root.label.trim().length > 0 ? root.label.trim() : fallbackLabel;
+        normalizedRoots.push({
+          ...root,
+          label: label.slice(0, 64),
+          path: normalizedPath,
+          access: root.access ?? "reference",
+        });
+      }
+      return normalizedRoots;
+    });
+
   return {
     normalizeWorkspaceRoot,
     resolveRelativePathWithinRoot,
+    normalizeAttachedWorkspaceRoots,
   } satisfies WorkspacePathsShape;
 });
 

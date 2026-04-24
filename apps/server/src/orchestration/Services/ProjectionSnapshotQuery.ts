@@ -15,6 +15,7 @@ import type {
   OrchestrationThread,
   OrchestrationThreadShell,
   ProjectId,
+  ThreadWorkspaceRoot,
   ThreadId,
 } from "@t3tools/contracts";
 import { Context } from "effect";
@@ -33,6 +34,7 @@ export interface ProjectionThreadCheckpointContext {
   readonly projectId: ProjectId;
   readonly workspaceRoot: string;
   readonly worktreePath: string | null;
+  readonly attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly checkpoints: ReadonlyArray<OrchestrationCheckpointSummary>;
 }
 

@@ -282,6 +282,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           runtimeMode: "full-access",
           branch: null,
           worktreePath: null,
+          attachedWorkspaceRoots: [],
           latestTurn: {
             turnId: asTurnId("turn-1"),
             state: "completed",
@@ -392,6 +393,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           runtimeMode: "full-access",
           branch: null,
           worktreePath: null,
+          attachedWorkspaceRoots: [],
           latestTurn: {
             turnId: asTurnId("turn-1"),
             state: "completed",
@@ -692,6 +694,7 @@ projectionSnapshotLayer("ProjectionSnapshotQuery", (it) => {
           projectId: asProjectId("project-context"),
           workspaceRoot: "/tmp/context-workspace",
           worktreePath: "/tmp/context-worktree",
+          attachedWorkspaceRoots: [],
           checkpoints: [
             {
               turnId: asTurnId("turn-1"),

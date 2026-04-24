@@ -18,6 +18,7 @@ import { getModelSelectionStringOptionValue } from "@t3tools/shared/model";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { prependWorkspaceRootsInstructions } from "../workspaceRoots.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 import {
   ProviderAdapterProcessError,
@@ -1067,6 +1068,7 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
             status: "ready",
             runtimeMode: input.runtimeMode,
             cwd: directory,
+            ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
             ...(input.modelSelection ? { model: input.modelSelection.model } : {}),
             threadId: input.threadId,
             createdAt,
@@ -1131,7 +1133,10 @@ export function makeOpenCodeAdapterLive(options?: OpenCodeAdapterLiveOptions) {
           });
         }
 
-        const text = input.input?.trim();
+        const text = prependWorkspaceRootsInstructions({
+          text: input.input,
+          workspaceRoots: input.workspaceRoots ?? context.session.workspaceRoots,
+        })?.trim();
         const fileParts = toOpenCodeFileParts({
           attachments: input.attachments,
           resolveAttachmentPath: (attachment) =>

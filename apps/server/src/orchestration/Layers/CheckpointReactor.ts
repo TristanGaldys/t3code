@@ -7,14 +7,16 @@ import {
   TurnId,
   type OrchestrationEvent,
   type ProviderRuntimeEvent,
+  type ThreadWorkspaceRoot,
 } from "@t3tools/contracts";
 import { Cause, Effect, Layer, Option, Stream } from "effect";
 import { makeDrainableWorker } from "@t3tools/shared/DrainableWorker";
 
 import { parseTurnDiffFilesFromUnifiedDiff } from "../../checkpointing/Diffs.ts";
 import {
-  checkpointRefForThreadTurn,
-  resolveThreadWorkspaceCwd,
+  checkpointRefForThreadTurnRoot,
+  PRIMARY_WORKSPACE_ROOT_ID,
+  resolveThreadWorkspaceRoots,
 } from "../../checkpointing/Utils.ts";
 import { CheckpointStore } from "../../checkpointing/Services/CheckpointStore.ts";
 import { ProviderService } from "../../provider/Services/ProviderService.ts";
@@ -36,6 +38,10 @@ type ReactorInput =
       readonly source: "domain";
       readonly event: OrchestrationEvent;
     };
+
+interface CheckpointRoot extends ThreadWorkspaceRoot {
+  readonly isPrimary: boolean;
+}
 
 function toTurnId(value: string | undefined): TurnId | null {
   return value === undefined ? null : TurnId.make(String(value));
@@ -155,36 +161,45 @@ const make = Effect.gen(function* () {
   // active provider session CWD and falling back to the thread/project config.
   // Returns undefined when no CWD can be determined or the workspace is not
   // a git repository.
-  const resolveCheckpointCwd = Effect.fn("resolveCheckpointCwd")(function* (input: {
+  const resolveCheckpointRoots = Effect.fn("resolveCheckpointRoots")(function* (input: {
     readonly threadId: ThreadId;
-    readonly thread: { readonly projectId: ProjectId; readonly worktreePath: string | null };
+    readonly thread: {
+      readonly projectId: ProjectId;
+      readonly worktreePath: string | null;
+      readonly attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
+    };
     readonly projects: ReadonlyArray<{ readonly id: ProjectId; readonly workspaceRoot: string }>;
     readonly preferSessionRuntime: boolean;
-  }): Effect.fn.Return<string | undefined> {
+  }): Effect.fn.Return<ReadonlyArray<CheckpointRoot>> {
     const fromSession = yield* resolveSessionRuntimeForThread(input.threadId);
-    const fromThread = resolveThreadWorkspaceCwd({
+    const roots = resolveThreadWorkspaceRoots({
       thread: input.thread,
       projects: input.projects,
     });
-
-    const cwd = input.preferSessionRuntime
-      ? (Option.match(fromSession, {
-          onNone: () => undefined,
-          onSome: (runtime) => runtime.cwd,
-        }) ?? fromThread)
-      : (fromThread ??
-        Option.match(fromSession, {
-          onNone: () => undefined,
-          onSome: (runtime) => runtime.cwd,
-        }));
-
-    if (!cwd) {
-      return undefined;
+    const sessionCwd = Option.match(fromSession, {
+      onNone: () => undefined,
+      onSome: (runtime) => runtime.cwd,
+    });
+    const rootsWithSessionPrimary = roots.map((root, index) => {
+      if (index !== 0 || !input.preferSessionRuntime || !sessionCwd) {
+        return root;
+      }
+      return Object.assign({}, root, { path: sessionCwd });
+    });
+    const gitRoots: CheckpointRoot[] = [];
+    for (const root of rootsWithSessionPrimary) {
+      if (root.access !== "editable") {
+        continue;
+      }
+      if (!isGitWorkspace(root.path)) {
+        continue;
+      }
+      gitRoots.push({
+        ...root,
+        isPrimary: root.id === PRIMARY_WORKSPACE_ROOT_ID,
+      });
     }
-    if (!isGitWorkspace(cwd)) {
-      return undefined;
-    }
-    return cwd;
+    return gitRoots;
   });
 
   // Shared tail for both capture paths: creates the git checkpoint ref, diffs
@@ -200,70 +215,88 @@ const make = Effect.gen(function* () {
         readonly turnId: TurnId | null;
       }>;
     };
-    readonly cwd: string;
+    readonly roots: ReadonlyArray<CheckpointRoot>;
     readonly turnCount: number;
     readonly status: "ready" | "missing" | "error";
     readonly assistantMessageId: MessageId | undefined;
     readonly createdAt: string;
   }) {
     const fromTurnCount = Math.max(0, input.turnCount - 1);
-    const fromCheckpointRef = checkpointRefForThreadTurn(input.threadId, fromTurnCount);
-    const targetCheckpointRef = checkpointRefForThreadTurn(input.threadId, input.turnCount);
-
-    const fromCheckpointExists = yield* checkpointStore.hasCheckpointRef({
-      cwd: input.cwd,
-      checkpointRef: fromCheckpointRef,
-    });
-    if (!fromCheckpointExists) {
-      yield* Effect.logWarning("checkpoint capture missing pre-turn baseline", {
-        threadId: input.threadId,
-        turnId: input.turnId,
-        fromTurnCount,
-      });
-    }
-
-    yield* checkpointStore.captureCheckpoint({
-      cwd: input.cwd,
-      checkpointRef: targetCheckpointRef,
-    });
-
-    // Invalidate the workspace entry cache so the @-mention file picker
-    // reflects files created or deleted during this turn.
-    yield* workspaceEntries.invalidate(input.cwd);
-
-    const files = yield* checkpointStore
-      .diffCheckpoints({
-        cwd: input.cwd,
-        fromCheckpointRef,
-        toCheckpointRef: targetCheckpointRef,
-        fallbackFromToHead: false,
-      })
-      .pipe(
-        Effect.map((diff) =>
-          parseTurnDiffFilesFromUnifiedDiff(diff).map((file) => ({
-            path: file.path,
-            kind: "modified" as const,
-            additions: file.additions,
-            deletions: file.deletions,
-          })),
-        ),
-        Effect.tapError((error) =>
-          appendCaptureFailureActivity({
-            threadId: input.threadId,
-            turnId: input.turnId,
-            detail: `Checkpoint captured, but turn diff summary is unavailable: ${error.message}`,
-            createdAt: input.createdAt,
-          }),
-        ),
-        Effect.catch((error) =>
-          Effect.logWarning("failed to derive checkpoint file summary", {
-            threadId: input.threadId,
-            turnId: input.turnId,
-            turnCount: input.turnCount,
-            detail: error.message,
-          }).pipe(Effect.as([])),
-        ),
-      );
+    const targetCheckpointRef = checkpointRefForThreadTurnRoot(
+      input.threadId,
+      PRIMARY_WORKSPACE_ROOT_ID,
+      input.turnCount,
+    );
+    const files = (yield* Effect.forEach(
+      input.roots,
+      (root) =>
+        Effect.gen(function* () {
+          const fromCheckpointRef = checkpointRefForThreadTurnRoot(
+            input.threadId,
+            root.id,
+            fromTurnCount,
+          );
+          const rootTargetCheckpointRef = checkpointRefForThreadTurnRoot(
+            input.threadId,
+            root.id,
+            input.turnCount,
+          );
+          const fromCheckpointExists = yield* checkpointStore.hasCheckpointRef({
+            cwd: root.path,
+            checkpointRef: fromCheckpointRef,
+          });
+          if (!fromCheckpointExists) {
+            yield* Effect.logWarning("checkpoint capture missing pre-turn baseline", {
+              threadId: input.threadId,
+              turnId: input.turnId,
+              rootId: root.id,
+              fromTurnCount,
+            });
+          }
+          yield* checkpointStore.captureCheckpoint({
+            cwd: root.path,
+            checkpointRef: rootTargetCheckpointRef,
+          });
+          yield* workspaceEntries.invalidate(root.path);
+          return yield* checkpointStore
+            .diffCheckpoints({
+              cwd: root.path,
+              fromCheckpointRef,
+              toCheckpointRef: rootTargetCheckpointRef,
+              fallbackFromToHead: false,
+            })
+            .pipe(
+              Effect.map((diff) =>
+                parseTurnDiffFilesFromUnifiedDiff(diff).map((file) => ({
+                  path: file.path,
+                  rootId: root.id,
+                  rootLabel: root.label,
+                  kind: "modified" as const,
+                  additions: file.additions,
+                  deletions: file.deletions,
+                })),
+              ),
+              Effect.tapError((error) =>
+                appendCaptureFailureActivity({
+                  threadId: input.threadId,
+                  turnId: input.turnId,
+                  detail: `Checkpoint captured for ${root.label}, but turn diff summary is unavailable: ${error.message}`,
+                  createdAt: input.createdAt,
+                }),
+              ),
+              Effect.catch((error) =>
+                Effect.logWarning("failed to derive checkpoint file summary", {
+                  threadId: input.threadId,
+                  turnId: input.turnId,
+                  turnCount: input.turnCount,
+                  rootId: root.id,
+                  detail: error.message,
+                }).pipe(Effect.as([])),
+              ),
+            );
+        }),
+      { concurrency: 1 },
+    )).flat();
 
     const assistantMessageId =
       input.assistantMessageId ??
@@ -352,13 +385,13 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const checkpointCwd = yield* resolveCheckpointCwd({
+      const checkpointRoots = yield* resolveCheckpointRoots({
         threadId: thread.id,
         thread,
         projects: readModel.projects,
         preferSessionRuntime: true,
       });
-      if (!checkpointCwd) {
+      if (checkpointRoots.length === 0) {
         return;
       }
 
@@ -379,7 +412,7 @@ const make = Effect.gen(function* () {
         threadId: thread.id,
         turnId,
         thread,
-        cwd: checkpointCwd,
+        roots: checkpointRoots,
         turnCount: nextTurnCount,
         status: checkpointStatusFromRuntime(event.payload.state),
         assistantMessageId: undefined,
@@ -428,13 +461,13 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const checkpointCwd = yield* resolveCheckpointCwd({
+    const checkpointRoots = yield* resolveCheckpointRoots({
       threadId,
       thread,
       projects: readModel.projects,
       preferSessionRuntime: true,
     });
-    if (!checkpointCwd) {
+    if (checkpointRoots.length === 0) {
       return;
     }
 
@@ -442,7 +475,7 @@ const make = Effect.gen(function* () {
       threadId,
       turnId,
       thread,
-      cwd: checkpointCwd,
+      roots: checkpointRoots,
       turnCount: checkpointTurnCount,
       status: "ready",
       assistantMessageId: event.payload.assistantMessageId ?? undefined,
@@ -463,13 +496,13 @@ const make = Effect.gen(function* () {
         return;
       }
 
-      const checkpointCwd = yield* resolveCheckpointCwd({
+      const checkpointRoots = yield* resolveCheckpointRoots({
         threadId: thread.id,
         thread,
         projects: readModel.projects,
         preferSessionRuntime: false,
       });
-      if (!checkpointCwd) {
+      if (checkpointRoots.length === 0) {
         return;
       }
 
@@ -477,24 +510,39 @@ const make = Effect.gen(function* () {
         (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
         0,
       );
-      const baselineCheckpointRef = checkpointRefForThreadTurn(thread.id, currentTurnCount);
-      const baselineExists = yield* checkpointStore.hasCheckpointRef({
-        cwd: checkpointCwd,
-        checkpointRef: baselineCheckpointRef,
-      });
-      if (baselineExists) {
-        return;
-      }
-
-      yield* checkpointStore.captureCheckpoint({
-        cwd: checkpointCwd,
-        checkpointRef: baselineCheckpointRef,
-      });
+      const primaryBaselineCheckpointRef = checkpointRefForThreadTurnRoot(
+        thread.id,
+        PRIMARY_WORKSPACE_ROOT_ID,
+        currentTurnCount,
+      );
+      yield* Effect.forEach(
+        checkpointRoots,
+        (root) =>
+          Effect.gen(function* () {
+            const baselineCheckpointRef = checkpointRefForThreadTurnRoot(
+              thread.id,
+              root.id,
+              currentTurnCount,
+            );
+            const baselineExists = yield* checkpointStore.hasCheckpointRef({
+              cwd: root.path,
+              checkpointRef: baselineCheckpointRef,
+            });
+            if (baselineExists) {
+              return;
+            }
+            yield* checkpointStore.captureCheckpoint({
+              cwd: root.path,
+              checkpointRef: baselineCheckpointRef,
+            });
+          }),
+        { concurrency: 1 },
+      );
       yield* receiptBus.publish({
         type: "checkpoint.baseline.captured",
         threadId: thread.id,
         checkpointTurnCount: currentTurnCount,
-        checkpointRef: baselineCheckpointRef,
+        checkpointRef: primaryBaselineCheckpointRef,
         createdAt: event.createdAt,
       });
     },
@@ -545,13 +593,13 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const checkpointCwd = yield* resolveCheckpointCwd({
+    const checkpointRoots = yield* resolveCheckpointRoots({
       threadId,
       thread,
       projects: readModel.projects,
       preferSessionRuntime: false,
     });
-    if (!checkpointCwd) {
+    if (checkpointRoots.length === 0) {
       return;
     }
 
@@ -559,24 +607,39 @@ const make = Effect.gen(function* () {
       (maxTurnCount, checkpoint) => Math.max(maxTurnCount, checkpoint.checkpointTurnCount),
       0,
     );
-    const baselineCheckpointRef = checkpointRefForThreadTurn(threadId, currentTurnCount);
-    const baselineExists = yield* checkpointStore.hasCheckpointRef({
-      cwd: checkpointCwd,
-      checkpointRef: baselineCheckpointRef,
-    });
-    if (baselineExists) {
-      return;
-    }
-
-    yield* checkpointStore.captureCheckpoint({
-      cwd: checkpointCwd,
-      checkpointRef: baselineCheckpointRef,
-    });
+    const primaryBaselineCheckpointRef = checkpointRefForThreadTurnRoot(
+      threadId,
+      PRIMARY_WORKSPACE_ROOT_ID,
+      currentTurnCount,
+    );
+    yield* Effect.forEach(
+      checkpointRoots,
+      (root) =>
+        Effect.gen(function* () {
+          const baselineCheckpointRef = checkpointRefForThreadTurnRoot(
+            threadId,
+            root.id,
+            currentTurnCount,
+          );
+          const baselineExists = yield* checkpointStore.hasCheckpointRef({
+            cwd: root.path,
+            checkpointRef: baselineCheckpointRef,
+          });
+          if (baselineExists) {
+            return;
+          }
+          yield* checkpointStore.captureCheckpoint({
+            cwd: root.path,
+            checkpointRef: baselineCheckpointRef,
+          });
+        }),
+      { concurrency: 1 },
+    );
     yield* receiptBus.publish({
       type: "checkpoint.baseline.captured",
       threadId,
       checkpointTurnCount: currentTurnCount,
-      checkpointRef: baselineCheckpointRef,
+      checkpointRef: primaryBaselineCheckpointRef,
       createdAt: event.occurredAt,
     });
   });
@@ -598,21 +661,17 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const sessionRuntime = yield* resolveSessionRuntimeForThread(event.payload.threadId);
-    if (Option.isNone(sessionRuntime)) {
+    const checkpointRoots = yield* resolveCheckpointRoots({
+      threadId: event.payload.threadId,
+      thread,
+      projects: readModel.projects,
+      preferSessionRuntime: true,
+    });
+    if (checkpointRoots.length === 0) {
       yield* appendRevertFailureActivity({
         threadId: event.payload.threadId,
         turnCount: event.payload.turnCount,
-        detail: "No active provider session with workspace cwd is bound to this thread.",
-        createdAt: now,
-      }).pipe(Effect.catch(() => Effect.void));
-      return;
-    }
-    if (!isGitWorkspace(sessionRuntime.value.cwd)) {
-      yield* appendRevertFailureActivity({
-        threadId: event.payload.threadId,
-        turnCount: event.payload.turnCount,
-        detail: "Checkpoints are unavailable because this project is not a git repository.",
+        detail: "No editable git workspace roots are available for this thread.",
         createdAt: now,
       }).pipe(Effect.catch(() => Effect.void));
       return;
@@ -633,33 +692,47 @@ const make = Effect.gen(function* () {
       return;
     }
 
-    const targetCheckpointRef =
-      event.payload.turnCount === 0
-        ? checkpointRefForThreadTurn(event.payload.threadId, 0)
-        : thread.checkpoints.find(
-            (checkpoint) => checkpoint.checkpointTurnCount === event.payload.turnCount,
-          )?.checkpointRef;
-
-    if (!targetCheckpointRef) {
-      yield* appendRevertFailureActivity({
-        threadId: event.payload.threadId,
-        turnCount: event.payload.turnCount,
-        detail: `Checkpoint ref for turn ${event.payload.turnCount} is unavailable in read model.`,
-        createdAt: now,
-      }).pipe(Effect.catch(() => Effect.void));
-      return;
+    const targetRefsByRoot = checkpointRoots.map((root) => ({
+      root,
+      checkpointRef: checkpointRefForThreadTurnRoot(
+        event.payload.threadId,
+        root.id,
+        event.payload.turnCount,
+      ),
+    }));
+    if (event.payload.turnCount > 0) {
+      for (const { root, checkpointRef } of targetRefsByRoot) {
+        const exists = yield* checkpointStore.hasCheckpointRef({
+          cwd: root.path,
+          checkpointRef,
+        });
+        if (!exists) {
+          yield* appendRevertFailureActivity({
+            threadId: event.payload.threadId,
+            turnCount: event.payload.turnCount,
+            detail: `Filesystem checkpoint is unavailable for ${root.label} at turn ${event.payload.turnCount}.`,
+            createdAt: now,
+          }).pipe(Effect.catch(() => Effect.void));
+          return;
+        }
+      }
     }
 
-    const restored = yield* checkpointStore.restoreCheckpoint({
-      cwd: sessionRuntime.value.cwd,
-      checkpointRef: targetCheckpointRef,
-      fallbackToHead: event.payload.turnCount === 0,
-    });
-    if (!restored) {
+    const restoreResults = yield* Effect.forEach(
+      targetRefsByRoot,
+      ({ root, checkpointRef }) =>
+        checkpointStore.restoreCheckpoint({
+          cwd: root.path,
+          checkpointRef,
+          fallbackToHead: event.payload.turnCount === 0,
+        }),
+      { concurrency: 1 },
+    );
+    if (!restoreResults.every(Boolean)) {
       yield* appendRevertFailureActivity({
         threadId: event.payload.threadId,
         turnCount: event.payload.turnCount,
-        detail: `Filesystem checkpoint is unavailable for turn ${event.payload.turnCount}.`,
+        detail: `Filesystem checkpoint is unavailable for one or more workspace roots at turn ${event.payload.turnCount}.`,
         createdAt: now,
       }).pipe(Effect.catch(() => Effect.void));
       return;
@@ -667,25 +740,34 @@ const make = Effect.gen(function* () {
 
     // Invalidate the workspace entry cache so the @-mention file picker
     // reflects the reverted filesystem state.
-    yield* workspaceEntries.invalidate(sessionRuntime.value.cwd);
+    yield* Effect.forEach(checkpointRoots, (root) => workspaceEntries.invalidate(root.path), {
+      concurrency: 1,
+    });
 
     const rolledBackTurns = Math.max(0, currentTurnCount - event.payload.turnCount);
     if (rolledBackTurns > 0) {
       yield* providerService.rollbackConversation({
-        threadId: sessionRuntime.value.threadId,
+        threadId: event.payload.threadId,
         numTurns: rolledBackTurns,
       });
     }
 
-    const staleCheckpointRefs = thread.checkpoints
+    const staleTurnCounts = thread.checkpoints
       .filter((checkpoint) => checkpoint.checkpointTurnCount > event.payload.turnCount)
-      .map((checkpoint) => checkpoint.checkpointRef);
+      .map((checkpoint) => checkpoint.checkpointTurnCount);
 
-    if (staleCheckpointRefs.length > 0) {
-      yield* checkpointStore.deleteCheckpointRefs({
-        cwd: sessionRuntime.value.cwd,
-        checkpointRefs: staleCheckpointRefs,
-      });
+    if (staleTurnCounts.length > 0) {
+      yield* Effect.forEach(
+        checkpointRoots,
+        (root) =>
+          checkpointStore.deleteCheckpointRefs({
+            cwd: root.path,
+            checkpointRefs: staleTurnCounts.map((turnCount) =>
+              checkpointRefForThreadTurnRoot(event.payload.threadId, root.id, turnCount),
+            ),
+          }),
+        { concurrency: 1 },
+      );
     }
 
     yield* orchestrationEngine

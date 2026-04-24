@@ -16,6 +16,7 @@ import {
   ProviderSessionStartInput,
   ThreadId,
   TurnId,
+  WorkspaceRootId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { it, assert, vi } from "@effect/vitest";
@@ -79,6 +80,7 @@ function makeFakeCodexAdapter(provider: ProviderKind = "codex") {
         threadId: input.threadId,
         resumeCursor: input.resumeCursor ?? { opaque: `resume-${String(input.threadId)}` },
         cwd: input.cwd ?? process.cwd(),
+        ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
         createdAt: now,
         updatedAt: now,
       };
@@ -930,10 +932,27 @@ routing.layer("ProviderServiceLive routing", (it) => {
       const runtimeRepository = yield* ProviderSessionRuntimeRepository;
 
       const threadId = asThreadId("thread-runtime-status");
+      const workspaceRoots = [
+        {
+          id: WorkspaceRootId.make("primary"),
+          label: "project",
+          path: "/tmp/project",
+          access: "editable",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+        {
+          id: WorkspaceRootId.make("docs"),
+          label: "docs",
+          path: "/tmp/docs",
+          access: "reference",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+      ] as const;
       const session = yield* provider.startSession(threadId, {
         provider: "codex",
         threadId,
         runtimeMode: "full-access",
+        workspaceRoots,
       });
       yield* provider.sendTurn({
         threadId: session.threadId,
@@ -954,12 +973,17 @@ routing.layer("ProviderServiceLive routing", (it) => {
           const runtimePayload = payload as {
             cwd: string;
             model: string | null;
+            workspaceRoots: unknown;
             activeTurnId: string | null;
             lastError: string | null;
             lastRuntimeEvent: string | null;
           };
           assert.equal(runtimePayload.cwd, session.cwd);
           assert.equal(runtimePayload.model, null);
+          assert.deepEqual(
+            (runtimePayload.workspaceRoots as typeof workspaceRoots).map((root) => root.path),
+            ["/tmp/project", "/tmp/docs"],
+          );
           assert.equal(runtimePayload.activeTurnId, `turn-${String(session.threadId)}`);
           assert.equal(runtimePayload.lastError, null);
           assert.equal(runtimePayload.lastRuntimeEvent, "provider.sendTurn");

@@ -8,7 +8,12 @@ import { assert, it } from "@effect/vitest";
 import { Deferred, Effect, Fiber, Layer, Stream } from "effect";
 import { createModelSelection } from "@t3tools/shared/model";
 
-import { ApprovalRequestId, type ProviderRuntimeEvent, ThreadId } from "@t3tools/contracts";
+import {
+  ApprovalRequestId,
+  type ProviderRuntimeEvent,
+  ThreadId,
+  WorkspaceRootId,
+} from "@t3tools/contracts";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
@@ -215,6 +220,71 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       const exitLog = yield* Effect.promise(() => waitForFileContent(exitLogPath));
       assert.include(exitLog, "SIGTERM");
+    }),
+  );
+
+  it.effect("prefixes workspace root instructions on ACP prompts", () =>
+    Effect.gen(function* () {
+      const adapter = yield* CursorAdapter;
+      const settings = yield* ServerSettingsService;
+      const threadId = ThreadId.make("cursor-workspace-roots-thread");
+      const tempDir = yield* Effect.promise(() =>
+        mkdtemp(path.join(os.tmpdir(), "cursor-root-log-")),
+      );
+      const requestLogPath = path.join(tempDir, "requests.jsonl");
+      const argvLogPath = path.join(tempDir, "argv.log");
+      const workspaceRoots = [
+        {
+          id: WorkspaceRootId.make("primary"),
+          label: "project",
+          path: "/tmp/project",
+          access: "editable",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+        {
+          id: WorkspaceRootId.make("docs"),
+          label: "docs",
+          path: "/tmp/docs",
+          access: "reference",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+      ] as const;
+
+      const wrapperPath = yield* Effect.promise(() =>
+        makeProbeWrapper(requestLogPath, argvLogPath),
+      );
+      yield* settings.updateSettings({ providers: { cursor: { binaryPath: wrapperPath } } });
+
+      const session = yield* adapter.startSession({
+        threadId,
+        provider: "cursor",
+        cwd: process.cwd(),
+        runtimeMode: "full-access",
+        workspaceRoots,
+      });
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Use the docs",
+        attachments: [],
+        workspaceRoots,
+      });
+
+      const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+      const promptRequest = requests.find((entry) => entry["method"] === "session/prompt");
+      const payload = promptRequest?.["payload"] as
+        | { prompt?: Array<{ type?: string; text?: string }> }
+        | undefined;
+      const text = payload?.prompt?.find((part) => part.type === "text")?.text ?? "";
+
+      assert.deepStrictEqual(
+        session.workspaceRoots?.map((root) => root.path),
+        ["/tmp/project", "/tmp/docs"],
+      );
+      assert.match(text, /Workspace folders for this thread:/);
+      assert.match(text, /- docs: \/tmp\/docs \(attached, reference\)/);
+      assert.match(text, /Use the docs/);
+
+      yield* adapter.stopSession(threadId);
     }),
   );
 

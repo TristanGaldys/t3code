@@ -41,6 +41,7 @@ import type * as EffectAcpSchema from "effect-acp/schema";
 import { resolveAttachmentPath } from "../../attachmentStore.ts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
+import { prependWorkspaceRootsInstructions } from "../workspaceRoots.ts";
 import {
   ProviderAdapterProcessError,
   ProviderAdapterRequestError,
@@ -670,6 +671,7 @@ function makeCursorAdapter(options?: CursorAdapterLiveOptions) {
             runtimeMode: input.runtimeMode,
             cwd,
             model: cursorModelSelection?.model,
+            ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
             threadId: input.threadId,
             resumeCursor: {
               schemaVersion: CURSOR_RESUME_VERSION,
@@ -850,8 +852,12 @@ function makeCursorAdapter(options?: CursorAdapterLiveOptions) {
         });
 
         const promptParts: Array<EffectAcpSchema.ContentBlock> = [];
-        if (input.input?.trim()) {
-          promptParts.push({ type: "text", text: input.input.trim() });
+        const text = prependWorkspaceRootsInstructions({
+          text: input.input,
+          workspaceRoots: input.workspaceRoots ?? ctx.session.workspaceRoots,
+        })?.trim();
+        if (text) {
+          promptParts.push({ type: "text", text });
         }
         if (input.attachments && input.attachments.length > 0) {
           for (const attachment of input.attachments) {

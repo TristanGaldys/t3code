@@ -14,6 +14,7 @@ import {
   type ProviderUserInputAnswers,
   RuntimeMode,
   ThreadId,
+  type ThreadWorkspaceRoot,
   TurnId,
 } from "@t3tools/contracts";
 import { normalizeModelSlug } from "@t3tools/shared/model";
@@ -31,6 +32,7 @@ import {
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
+import { formatWorkspaceRootsInstructions } from "../workspaceRoots.ts";
 
 const PROVIDER = "codex" as const;
 
@@ -79,6 +81,7 @@ export interface CodexSessionRuntimeOptions {
   readonly binaryPath: string;
   readonly homePath?: string;
   readonly cwd: string;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly runtimeMode: RuntimeMode;
   readonly model?: string;
   readonly serviceTier?: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
@@ -92,6 +95,7 @@ export interface CodexSessionRuntimeSendTurnInput {
   readonly serviceTier?: EffectCodexSchema.V2TurnStartParams__ServiceTier | undefined;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
   readonly interactionMode?: ProviderInteractionMode;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }
 
 export interface CodexThreadTurnSnapshot {
@@ -261,15 +265,18 @@ function runtimeModeToThreadConfig(input: RuntimeMode): {
 
 function buildThreadStartParams(input: {
   readonly cwd: string;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly runtimeMode: RuntimeMode;
   readonly model: string | undefined;
   readonly serviceTier: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
 }): EffectCodexSchema.V2ThreadStartParams {
   const config = runtimeModeToThreadConfig(input.runtimeMode);
+  const developerInstructions = formatWorkspaceRootsInstructions(input.workspaceRoots);
   return {
     cwd: input.cwd,
     approvalPolicy: config.approvalPolicy,
     sandbox: config.sandbox,
+    ...(developerInstructions ? { developerInstructions } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
   };
@@ -299,20 +306,26 @@ function buildCodexCollaborationMode(input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }): EffectCodexSchema.V2TurnStartParams__CollaborationMode | undefined {
-  if (input.interactionMode === undefined) {
+  if (input.interactionMode === undefined && (input.workspaceRoots?.length ?? 0) === 0) {
     return undefined;
   }
+  const interactionMode = input.interactionMode ?? "default";
+  const rootInstructions = formatWorkspaceRootsInstructions(input.workspaceRoots);
+  const modeInstructions =
+    interactionMode === "plan"
+      ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
+      : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS;
   const model = normalizeCodexModelSlug(input.model) ?? DEFAULT_MODEL_BY_PROVIDER.codex;
   return {
-    mode: input.interactionMode,
+    mode: interactionMode,
     settings: {
       model,
       reasoning_effort: input.effort ?? "medium",
-      developer_instructions:
-        input.interactionMode === "plan"
-          ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
-          : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
+      developer_instructions: rootInstructions
+        ? `${modeInstructions}\n\n${rootInstructions}`
+        : modeInstructions,
     },
   };
 }
@@ -326,6 +339,7 @@ export function buildTurnStartParams(input: {
   readonly serviceTier?: EffectCodexSchema.V2TurnStartParams__ServiceTier;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
   readonly interactionMode?: ProviderInteractionMode;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }): Effect.Effect<
   CodexTurnStartParamsWithCollaborationMode,
   CodexErrors.CodexAppServerProtocolParseError
@@ -346,6 +360,7 @@ export function buildTurnStartParams(input: {
     ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
+    ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
   });
 
   return Schema.decodeUnknownEffect(CodexTurnStartParamsWithCollaborationMode)({
@@ -408,6 +423,7 @@ export const openCodexThread = (input: {
   readonly threadId: ThreadId;
   readonly runtimeMode: RuntimeMode;
   readonly cwd: string;
+  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly requestedModel: string | undefined;
   readonly serviceTier: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
   readonly resumeThreadId: string | undefined;
@@ -418,6 +434,7 @@ export const openCodexThread = (input: {
     runtimeMode: input.runtimeMode,
     model: input.requestedModel,
     serviceTier: input.serviceTier,
+    ...(input.workspaceRoots !== undefined ? { workspaceRoots: input.workspaceRoots } : {}),
   });
 
   if (resumeThreadId === undefined) {
@@ -1150,6 +1167,7 @@ export const makeCodexSessionRuntime = (
         requestedModel,
         serviceTier: options.serviceTier,
         resumeThreadId: readResumeCursorThreadId(options.resumeCursor),
+        ...(options.workspaceRoots !== undefined ? { workspaceRoots: options.workspaceRoots } : {}),
       });
 
       const providerThreadId = opened.thread.id;
@@ -1211,6 +1229,9 @@ export const makeCodexSessionRuntime = (
             ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
             ...(input.effort ? { effort: input.effort } : {}),
             ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
+            ...((input.workspaceRoots ?? options.workspaceRoots)
+              ? { workspaceRoots: input.workspaceRoots ?? options.workspaceRoots }
+              : {}),
           });
           const rawResponse = yield* client.raw.request("turn/start", params);
           const response = yield* Schema.decodeUnknownEffect(EffectCodexSchema.V2TurnStartResponse)(

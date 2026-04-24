@@ -447,6 +447,7 @@ const makeWsRpcLayer = (currentSessionId: AuthSessionId) =>
                 interactionMode: bootstrap.createThread.interactionMode,
                 branch: bootstrap.createThread.branch,
                 worktreePath: bootstrap.createThread.worktreePath,
+                attachedWorkspaceRoots: bootstrap.createThread.attachedWorkspaceRoots ?? [],
                 createdAt: bootstrap.createThread.createdAt,
               });
               createdThread = true;

@@ -5,7 +5,7 @@ import { it } from "@effect/vitest";
 import { Effect, Layer, Option } from "effect";
 import { beforeEach } from "vitest";
 
-import { ThreadId } from "@t3tools/contracts";
+import { ThreadId, WorkspaceRootId } from "@t3tools/contracts";
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
 import { ProviderSessionDirectory } from "../Services/ProviderSessionDirectory.ts";
@@ -39,6 +39,7 @@ const runtimeMock = {
     abortCalls: [] as string[],
     closeCalls: [] as string[],
     revertCalls: [] as Array<{ sessionID: string; messageID?: string }>,
+    promptAsyncCalls: [] as Array<{ parts?: Array<unknown> }>,
     promptAsyncError: null as Error | null,
     closeError: null as Error | null,
     messages: [] as MessageEntry[],
@@ -51,6 +52,7 @@ const runtimeMock = {
     this.state.abortCalls.length = 0;
     this.state.closeCalls.length = 0;
     this.state.revertCalls.length = 0;
+    this.state.promptAsyncCalls.length = 0;
     this.state.promptAsyncError = null;
     this.state.closeError = null;
     this.state.messages = [];
@@ -111,7 +113,8 @@ const OpenCodeRuntimeTestDouble: OpenCodeRuntimeShape = {
         abort: async ({ sessionID }: { sessionID: string }) => {
           runtimeMock.state.abortCalls.push(sessionID);
         },
-        promptAsync: async () => {
+        promptAsync: async (input: { parts?: Array<unknown> }) => {
+          runtimeMock.state.promptAsyncCalls.push(input.parts ? { parts: input.parts } : {});
           if (runtimeMock.state.promptAsyncError) {
             throw runtimeMock.state.promptAsyncError;
           }
@@ -296,6 +299,57 @@ it.layer(OpenCodeAdapterTestLayer)("OpenCodeAdapterLive", (it) => {
       assert.equal(sessions[0]?.status, "ready");
       assert.equal(sessions[0]?.activeTurnId, undefined);
       assert.equal(sessions[0]?.lastError, "prompt failed");
+    }),
+  );
+
+  it.effect("prefixes workspace root instructions on sendTurn", () =>
+    Effect.gen(function* () {
+      const adapter = yield* OpenCodeAdapter;
+      const threadId = asThreadId("thread-opencode-workspace-roots");
+      const workspaceRoots = [
+        {
+          id: WorkspaceRootId.make("primary"),
+          label: "project",
+          path: "/tmp/project",
+          access: "editable",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+        {
+          id: WorkspaceRootId.make("docs"),
+          label: "docs",
+          path: "/tmp/docs",
+          access: "reference",
+          createdAt: "2026-04-24T00:00:00.000Z",
+        },
+      ] as const;
+      const session = yield* adapter.startSession({
+        provider: "opencode",
+        threadId,
+        runtimeMode: "full-access",
+        workspaceRoots,
+      });
+
+      yield* adapter.sendTurn({
+        threadId,
+        input: "Read the docs",
+        workspaceRoots,
+        modelSelection: {
+          provider: "opencode",
+          model: "openai/gpt-5",
+        },
+      });
+
+      const textPart = runtimeMock.state.promptAsyncCalls[0]?.parts?.[0] as
+        | { type?: string; text?: string }
+        | undefined;
+      assert.deepEqual(
+        session.workspaceRoots?.map((root) => root.path),
+        ["/tmp/project", "/tmp/docs"],
+      );
+      assert.equal(textPart?.type, "text");
+      assert.match(textPart?.text ?? "", /Workspace folders for this thread:/);
+      assert.match(textPart?.text ?? "", /- docs: \/tmp\/docs \(attached, reference\)/);
+      assert.match(textPart?.text ?? "", /Read the docs/);
     }),
   );
 

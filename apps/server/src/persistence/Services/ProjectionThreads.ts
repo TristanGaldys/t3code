@@ -14,6 +14,7 @@ import {
   ProviderInteractionMode,
   RuntimeMode,
   ThreadId,
+  ThreadWorkspaceRoot,
   TurnId,
 } from "@t3tools/contracts";
 import { Option, Schema, Context } from "effect";
@@ -30,6 +31,7 @@ export const ProjectionThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
+  attachedWorkspaceRoots: Schema.optionalKey(Schema.Array(ThreadWorkspaceRoot)),
   latestTurnId: Schema.NullOr(TurnId),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,

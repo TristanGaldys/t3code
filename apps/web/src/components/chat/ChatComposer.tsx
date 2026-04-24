@@ -10,12 +10,14 @@ import type {
   RuntimeMode,
   ScopedThreadRef,
   ServerProvider,
+  ThreadWorkspaceRoot,
   ThreadId,
   TurnId,
 } from "@t3tools/contracts";
 import {
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  WorkspaceRootId,
 } from "@t3tools/contracts";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import {
@@ -29,7 +31,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQuery } from "@tanstack/react-query";
+import { useQueries } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { projectSearchEntriesQueryOptions } from "~/lib/projectReactQuery";
 import {
@@ -78,7 +80,7 @@ import {
 import { ContextWindowMeter } from "./ContextWindowMeter";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { basenameOfPath } from "../../vscode-icons";
-import { cn, randomUUID } from "~/lib/utils";
+import { cn, newCommandId, randomUUID } from "~/lib/utils";
 import { Separator } from "../ui/separator";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -87,13 +89,19 @@ import { toastManager } from "../ui/toast";
 import {
   BotIcon,
   CircleAlertIcon,
+  FolderIcon,
+  FolderPlusIcon,
   ListTodoIcon,
   type LucideIcon,
   LockIcon,
   LockOpenIcon,
   PenLineIcon,
+  StarIcon,
   XIcon,
 } from "lucide-react";
+import { Menu, MenuItem, MenuPopup, MenuSeparator as MenuDivider, MenuTrigger } from "../ui/menu";
+import { readEnvironmentApi } from "../../environmentApi";
+import { readLocalApi } from "../../localApi";
 import { proposedPlanTitle } from "../../proposedPlan";
 import {
   getProviderInteractionModeToggle,
@@ -134,6 +142,206 @@ const runtimeModeConfig: Record<
 const runtimeModeOptions = Object.keys(runtimeModeConfig) as RuntimeMode[];
 const COMPOSER_PATH_QUERY_DEBOUNCE_MS = 120;
 const EMPTY_PROJECT_ENTRIES: ProjectEntry[] = [];
+
+interface ComposerWorkspaceRoot extends ThreadWorkspaceRoot {
+  isPrimary?: boolean;
+}
+
+function WorkspaceFoldersControl(props: {
+  thread: Thread | undefined;
+  primaryPath: string | null;
+  onAttachedRootsChange: (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => Promise<void> | void;
+}) {
+  const { thread, primaryPath, onAttachedRootsChange } = props;
+  const attachedRoots = useMemo(
+    () => thread?.attachedWorkspaceRoots ?? [],
+    [thread?.attachedWorkspaceRoots],
+  );
+  const [openRootId, setOpenRootId] = useState<string | null>(null);
+  const roots = useMemo<ComposerWorkspaceRoot[]>(
+    () => [
+      ...(primaryPath
+        ? [
+            {
+              id: WorkspaceRootId.make("primary"),
+              label: basenameOfPath(primaryPath),
+              path: primaryPath,
+              access: "editable" as const,
+              createdAt: thread?.createdAt ?? new Date(0).toISOString(),
+              isPrimary: true,
+            },
+          ]
+        : []),
+      ...attachedRoots,
+    ],
+    [attachedRoots, primaryPath, thread?.createdAt],
+  );
+
+  const dispatchRoots = useCallback(
+    async (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => {
+      if (!thread) return;
+      await onAttachedRootsChange(nextRoots);
+    },
+    [onAttachedRootsChange, thread],
+  );
+
+  const addFolder = useCallback(async () => {
+    const api = readLocalApi();
+    const pickedPath = await api?.dialogs.pickFolder({ initialPath: primaryPath ?? "" });
+    if (!pickedPath) return;
+    const normalizedPickedPath = pickedPath.trim();
+    if (
+      attachedRoots.some((root) => root.path.toLowerCase() === normalizedPickedPath.toLowerCase())
+    ) {
+      return;
+    }
+    await dispatchRoots([
+      ...attachedRoots,
+      {
+        id: WorkspaceRootId.make(`root:${randomUUID()}`),
+        label: basenameOfPath(normalizedPickedPath).slice(0, 64),
+        path: normalizedPickedPath,
+        access: "reference",
+        createdAt: new Date().toISOString(),
+      },
+    ]);
+  }, [attachedRoots, dispatchRoots, primaryPath]);
+
+  const updateRootAccess = useCallback(
+    async (root: ThreadWorkspaceRoot, nextAccess: ThreadWorkspaceRoot["access"]) => {
+      await dispatchRoots(
+        attachedRoots.map((entry) =>
+          entry.id === root.id ? { ...entry, access: nextAccess } : entry,
+        ),
+      );
+    },
+    [attachedRoots, dispatchRoots],
+  );
+
+  const toggleRootAccess = useCallback(
+    async (root: ThreadWorkspaceRoot) => {
+      setOpenRootId(null);
+      await updateRootAccess(root, root.access === "editable" ? "reference" : "editable");
+    },
+    [updateRootAccess],
+  );
+
+  const removeRoot = useCallback(
+    async (root: ThreadWorkspaceRoot) => {
+      setOpenRootId(null);
+      await dispatchRoots(attachedRoots.filter((entry) => entry.id !== root.id));
+    },
+    [attachedRoots, dispatchRoots],
+  );
+
+  if (!thread || roots.length === 0) {
+    return null;
+  }
+
+  const renderRootChip = (root: ComposerWorkspaceRoot) => {
+    const status = root.isPrimary
+      ? {
+          label: "Primary workspace folder",
+          Icon: StarIcon,
+          iconClass: "text-muted-foreground",
+        }
+      : root.access === "editable"
+        ? {
+            label: "Editable workspace folder",
+            Icon: PenLineIcon,
+            iconClass: "text-muted-foreground",
+          }
+        : {
+            label: "Reference workspace folder",
+            Icon: LockIcon,
+            iconClass: "text-muted-foreground",
+          };
+    const StatusIcon = status.Icon;
+
+    return (
+      <Menu
+        key={root.id}
+        open={openRootId === root.id}
+        onOpenChange={(open) => setOpenRootId(open ? root.id : null)}
+      >
+        <MenuTrigger
+          render={
+            <button
+              type="button"
+              className={cn(
+                "inline-flex max-w-72 min-w-0 items-center gap-1.5 rounded-md border border-border/70 bg-card/80 px-2 py-1 text-left shadow-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
+              )}
+              aria-label={`${status.label}: ${root.label}`}
+              title={status.label}
+            />
+          }
+        >
+          <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
+          <span className="min-w-0 truncate font-medium text-foreground">
+            {basenameOfPath(root.label || root.path)}
+          </span>
+          <span
+            className={cn(
+              "inline-flex size-4 shrink-0 items-center justify-center",
+              status.iconClass,
+            )}
+          >
+            <StatusIcon aria-hidden="true" className="size-3" />
+            <span className="sr-only">{status.label}</span>
+          </span>
+        </MenuTrigger>
+        <MenuPopup align="start">
+          <div className="flex items-center justify-between gap-4 px-2 py-1.5 text-foreground text-xs">
+            <div className="flex min-w-0 items-center gap-2">
+              <StatusIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
+              <span>
+                {root.isPrimary ? "Primary" : root.access === "editable" ? "Editable" : "Reference"}
+              </span>
+            </div>
+            {!root.isPrimary ? (
+              <button
+                type="button"
+                className="shrink-0 rounded border border-border/70 px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
+                onClick={() => toggleRootAccess(root)}
+              >
+                Switch to {root.access === "editable" ? "reference" : "editable"}
+              </button>
+            ) : null}
+          </div>
+          <MenuDivider />
+          <div className="max-w-80 whitespace-normal break-all px-2 py-1.5 text-muted-foreground text-xs">
+            {root.path}
+          </div>
+          {!root.isPrimary ? (
+            <>
+              <MenuDivider />
+              <MenuItem onClick={() => removeRoot(root)}>Remove folder</MenuItem>
+            </>
+          ) : null}
+        </MenuPopup>
+      </Menu>
+    );
+  };
+
+  return (
+    <div className="mb-2 flex min-w-0 flex-wrap items-center gap-1.5 px-3 text-xs sm:px-4">
+      {roots.map(renderRootChip)}
+      {attachedRoots.length < 8 ? (
+        <Button
+          type="button"
+          variant="ghost"
+          size="sm"
+          className="inline-flex h-auto min-h-0 items-center gap-1.5 rounded-md border border-border/70 bg-card/80 px-2 py-1 shadow-sm hover:bg-accent"
+          onClick={addFolder}
+          aria-label="Add workspace folder"
+          title="Add workspace folder"
+        >
+          <FolderPlusIcon className="size-3.5" />
+        </Button>
+      ) : null}
+    </div>
+  );
+}
 
 const extendReplacementRangeForTrailingSpace = (
   text: string,
@@ -476,8 +684,8 @@ export const ChatComposer = memo(
       activeThreadId,
       activeThreadEnvironmentId: _activeThreadEnvironmentId,
       activeThread,
-      isServerThread: _isServerThread,
-      isLocalDraftThread: _isLocalDraftThread,
+      isServerThread,
+      isLocalDraftThread,
       phase,
       isConnecting,
       isSendBusy,
@@ -562,6 +770,7 @@ export const ChatComposer = memo(
       (store) => store.syncPersistedAttachments,
     );
     const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
+    const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
 
     // ------------------------------------------------------------------
     // Model state
@@ -702,27 +911,59 @@ export const ChatComposer = memo(
       (debouncerState) => ({ isPending: debouncerState.isPending }),
     );
     const effectivePathQuery = pathTriggerQuery.length > 0 ? debouncedPathQuery : "";
-    const workspaceEntriesQuery = useQuery(
-      projectSearchEntriesQueryOptions({
-        environmentId,
-        cwd: gitCwd,
-        query: effectivePathQuery,
-        enabled: isPathTrigger,
-        limit: 80,
-      }),
+    const workspaceSearchRoots = useMemo<ComposerWorkspaceRoot[]>(
+      () => [
+        ...(gitCwd
+          ? [
+              {
+                id: WorkspaceRootId.make("primary"),
+                label: basenameOfPath(gitCwd),
+                path: gitCwd,
+                access: "editable" as const,
+                createdAt: activeThread?.createdAt ?? new Date(0).toISOString(),
+                isPrimary: true,
+              },
+            ]
+          : []),
+        ...(activeThread?.attachedWorkspaceRoots ?? []),
+      ],
+      [activeThread?.attachedWorkspaceRoots, activeThread?.createdAt, gitCwd],
     );
-    const workspaceEntries = workspaceEntriesQuery.data?.entries ?? EMPTY_PROJECT_ENTRIES;
+    const workspaceEntryQueries = useQueries({
+      queries: workspaceSearchRoots.map((root) =>
+        projectSearchEntriesQueryOptions({
+          environmentId,
+          cwd: root.path,
+          query: effectivePathQuery,
+          enabled: isPathTrigger,
+          limit: 80,
+        }),
+      ),
+    });
+    const workspaceEntries = useMemo(
+      () =>
+        workspaceEntryQueries.flatMap((query, index) => {
+          const root = workspaceSearchRoots[index];
+          if (!root) return [];
+          return (query.data?.entries ?? EMPTY_PROJECT_ENTRIES).map((entry) => ({
+            entry,
+            root,
+          }));
+        }),
+      [workspaceEntryQueries, workspaceSearchRoots],
+    );
 
     const composerMenuItems = useMemo<ComposerCommandItem[]>(() => {
       if (!composerTrigger) return [];
       if (composerTrigger.kind === "path") {
-        return workspaceEntries.map((entry) => ({
-          id: `path:${entry.kind}:${entry.path}`,
+        return workspaceEntries.map(({ entry, root }) => ({
+          id: `path:${root.id}:${entry.kind}:${entry.path}`,
           type: "path",
-          path: entry.path,
+          path: root.isPrimary ? entry.path : `${root.path}/${entry.path}`,
           pathKind: entry.kind,
           label: basenameOfPath(entry.path),
-          description: entry.parentPath ?? "",
+          description: `${root.label}/${entry.parentPath ?? ""}`,
+          rootLabel: root.label,
         }));
       }
       if (composerTrigger.kind === "slash-command") {
@@ -848,8 +1089,7 @@ export const ChatComposer = memo(
     const isComposerMenuLoading =
       composerTriggerKind === "path" &&
       ((pathTriggerQuery.length > 0 && composerPathQueryDebouncer.state.isPending) ||
-        workspaceEntriesQuery.isLoading ||
-        workspaceEntriesQuery.isFetching);
+        workspaceEntryQueries.some((query) => query.isLoading || query.isFetching));
     const composerMenuEmptyState = useMemo(() => {
       if (composerTriggerKind === "skill") {
         return "No skills found. Try / to browse provider commands.";
@@ -1574,6 +1814,35 @@ export const ChatComposer = memo(
       addComposerImages(files);
       focusComposer();
     };
+    const handleWorkspaceRootsChange = useCallback(
+      async (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => {
+        if (!activeThread) return;
+        if (isLocalDraftThread) {
+          setDraftThreadContext(composerDraftTarget, {
+            attachedWorkspaceRoots: nextRoots,
+          });
+          return;
+        }
+        if (!isServerThread) return;
+        const api = readEnvironmentApi(environmentId);
+        if (!api) return;
+        await api.orchestration.dispatchCommand({
+          type: "thread.workspace-roots.set",
+          commandId: newCommandId(),
+          threadId: activeThread.id,
+          attachedWorkspaceRoots: nextRoots,
+          createdAt: new Date().toISOString(),
+        });
+      },
+      [
+        activeThread,
+        composerDraftTarget,
+        environmentId,
+        isLocalDraftThread,
+        isServerThread,
+        setDraftThreadContext,
+      ],
+    );
     const handleInterruptPrimaryAction = useCallback(() => {
       void onInterrupt();
     }, [onInterrupt]);
@@ -1697,6 +1966,12 @@ export const ChatComposer = memo(
         className="mx-auto w-full min-w-0 max-w-208"
         data-chat-composer-form="true"
       >
+        <WorkspaceFoldersControl
+          thread={activeThread}
+          primaryPath={gitCwd}
+          onAttachedRootsChange={handleWorkspaceRootsChange}
+        />
+
         <div
           className={cn(
             "group rounded-[22px] p-px transition-colors duration-200",
