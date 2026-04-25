@@ -227,6 +227,7 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
           interactionMode: command.interactionMode,
           branch: command.branch,
           worktreePath: command.worktreePath,
+          attachedWorkspaceRoots: command.attachedWorkspaceRoots ?? [],
           createdAt: command.createdAt,
           updatedAt: command.createdAt,
         },
@@ -323,6 +324,42 @@ export const decideOrchestrationCommand = Effect.fn("decideOrchestrationCommand"
             : {}),
           ...(command.branch !== undefined ? { branch: command.branch } : {}),
           ...(command.worktreePath !== undefined ? { worktreePath: command.worktreePath } : {}),
+          updatedAt: occurredAt,
+        },
+      };
+    }
+
+    case "thread.workspace-roots.set": {
+      const thread = yield* requireThread({
+        readModel,
+        command,
+        threadId: command.threadId,
+      });
+      const project = yield* requireProject({
+        readModel,
+        command,
+        projectId: thread.projectId,
+      });
+      const primaryRoot = thread.worktreePath ?? project.workspaceRoot;
+      const primaryKey = primaryRoot.toLowerCase();
+      if (command.attachedWorkspaceRoots.some((root) => root.path.toLowerCase() === primaryKey)) {
+        return yield* new OrchestrationCommandInvariantError({
+          commandType: command.type,
+          detail: "Primary workspace root cannot be added as an attached workspace folder.",
+        });
+      }
+      const occurredAt = nowIso();
+      return {
+        ...withEventBase({
+          aggregateKind: "thread",
+          aggregateId: command.threadId,
+          occurredAt,
+          commandId: command.commandId,
+        }),
+        type: "thread.workspace-roots-set",
+        payload: {
+          threadId: command.threadId,
+          attachedWorkspaceRoots: command.attachedWorkspaceRoots,
           updatedAt: occurredAt,
         },
       };

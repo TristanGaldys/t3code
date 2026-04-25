@@ -1369,6 +1369,7 @@ const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           threadId: input.threadId,
           cwd: input.cwd ?? process.cwd(),
           binaryPath: codexSettings.binaryPath,
+          ...(input.workspaceRoots !== undefined ? { workspaceRoots: input.workspaceRoots } : {}),
           ...(codexSettings.homePath ? { homePath: codexSettings.homePath } : {}),
           ...(Schema.is(CodexResumeCursorSchema)(input.resumeCursor)
             ? { resumeCursor: input.resumeCursor }
@@ -1512,6 +1513,7 @@ const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           : {}),
         ...(fastMode === true ? { serviceTier: "fast" } : {}),
         ...(input.interactionMode !== undefined ? { interactionMode: input.interactionMode } : {}),
+        ...(input.workspaceRoots !== undefined ? { workspaceRoots: input.workspaceRoots } : {}),
         ...(codexAttachments.length > 0 ? { attachments: codexAttachments } : {}),
       })
       .pipe(Effect.mapError((cause) => mapCodexRuntimeError(input.threadId, "turn/start", cause)));

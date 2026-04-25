@@ -16,6 +16,7 @@ import {
   ProviderRuntimeEvent,
   type RuntimeMode,
   ThreadId,
+  WorkspaceRootId,
 } from "@t3tools/contracts";
 import { createModelSelection } from "@t3tools/shared/model";
 import { assert, describe, it } from "@effect/vitest";
@@ -282,6 +283,56 @@ describe("ClaudeAdapterLive", () => {
       assert.deepEqual(createInput?.options.settingSources, ["user", "project", "local"]);
       assert.equal(createInput?.options.permissionMode, "bypassPermissions");
       assert.equal(createInput?.options.allowDangerouslySkipPermissions, true);
+    }).pipe(
+      Effect.provideService(Random.Random, makeDeterministicRandomService()),
+      Effect.provide(harness.layer),
+    );
+  });
+
+  it.effect("passes thread workspace roots as Claude additional directories", () => {
+    const harness = makeHarness();
+    return Effect.gen(function* () {
+      const adapter = yield* ClaudeAdapter;
+      const workspaceRoots = [
+        {
+          id: WorkspaceRootId.make("primary"),
+          label: "project",
+          path: "/tmp/project",
+          access: "editable",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+        {
+          id: WorkspaceRootId.make("root:docs"),
+          label: "docs",
+          path: "/tmp/docs",
+          access: "reference",
+          createdAt: "2026-01-01T00:00:00.000Z",
+        },
+      ] as const;
+      const session = yield* adapter.startSession({
+        threadId: THREAD_ID,
+        provider: "claudeAgent",
+        cwd: "/tmp/project",
+        workspaceRoots,
+        runtimeMode: "full-access",
+      });
+      yield* adapter.sendTurn({
+        threadId: session.threadId,
+        input: "Read the docs",
+        attachments: [],
+        workspaceRoots,
+      });
+
+      const createInput = harness.getLastCreateQueryInput();
+      assert.deepEqual(createInput?.options.additionalDirectories, ["/tmp/project", "/tmp/docs"]);
+      const promptText = yield* Effect.promise(() => readFirstPromptText(createInput));
+      assert.match(promptText ?? "", /Workspace folders for this thread:/);
+      assert.match(promptText ?? "", /- docs: \/tmp\/docs \(attached, reference\)/);
+      assert.match(promptText ?? "", /Read the docs/);
+      assert.deepEqual(
+        session.workspaceRoots?.map((root) => root.path),
+        ["/tmp/project", "/tmp/docs"],
+      );
     }).pipe(
       Effect.provideService(Random.Random, makeDeterministicRandomService()),
       Effect.provide(harness.layer),

@@ -4,6 +4,7 @@ import {
   type OrchestrationCommand,
   OrchestrationDispatchCommandError,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
+  type ThreadWorkspaceRoot,
 } from "@t3tools/contracts";
 
 import { createAttachmentId, resolveAttachmentPath } from "../attachmentStore.ts";
@@ -45,6 +46,18 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
           ),
         );
 
+    const normalizeAttachedWorkspaceRoots = (
+      attachedWorkspaceRoots: ReadonlyArray<ThreadWorkspaceRoot>,
+    ) =>
+      workspacePaths.normalizeAttachedWorkspaceRoots(attachedWorkspaceRoots).pipe(
+        Effect.mapError(
+          (cause) =>
+            new OrchestrationDispatchCommandError({
+              message: cause.message,
+            }),
+        ),
+      );
+
     if (command.type === "project.create") {
       return {
         ...command,
@@ -60,6 +73,24 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
       return {
         ...command,
         workspaceRoot: yield* normalizeProjectWorkspaceRoot(command.workspaceRoot),
+      } satisfies OrchestrationCommand;
+    }
+
+    if (command.type === "thread.workspace-roots.set") {
+      return {
+        ...command,
+        attachedWorkspaceRoots: yield* normalizeAttachedWorkspaceRoots(
+          command.attachedWorkspaceRoots,
+        ),
+      } satisfies OrchestrationCommand;
+    }
+
+    if (command.type === "thread.create" && command.attachedWorkspaceRoots !== undefined) {
+      return {
+        ...command,
+        attachedWorkspaceRoots: yield* normalizeAttachedWorkspaceRoots(
+          command.attachedWorkspaceRoots,
+        ),
       } satisfies OrchestrationCommand;
     }
 
@@ -134,6 +165,19 @@ export const normalizeDispatchCommand = (command: ClientOrchestrationCommand) =>
 
     return {
       ...command,
+      ...(command.bootstrap?.createThread
+        ? {
+            bootstrap: {
+              ...command.bootstrap,
+              createThread: {
+                ...command.bootstrap.createThread,
+                attachedWorkspaceRoots: yield* normalizeAttachedWorkspaceRoots(
+                  command.bootstrap.createThread.attachedWorkspaceRoots ?? [],
+                ),
+              },
+            },
+          }
+        : {}),
       message: {
         ...command.message,
         attachments: normalizedAttachments,

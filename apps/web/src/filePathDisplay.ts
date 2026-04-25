@@ -55,3 +55,30 @@ export function formatWorkspaceRelativePath(
   if (!line) return displayPath;
   return `${displayPath}:${line}${column ? `:${column}` : ""}`;
 }
+
+export interface WorkspacePathRoot {
+  readonly label: string;
+  readonly path: string;
+}
+
+export function formatMultiWorkspaceRelativePath(
+  pathWithPosition: string,
+  roots: ReadonlyArray<WorkspacePathRoot>,
+): string {
+  const { path } = splitPathAndPosition(pathWithPosition);
+  const normalizedPath = canonicalizeWindowsDrivePath(normalizePathSeparators(path)).toLowerCase();
+  const matchingRoot = roots
+    .map((root) => ({
+      root,
+      normalizedRoot: canonicalizeWindowsDrivePath(
+        normalizePathSeparators(trimTrailingPathSeparators(root.path)),
+      ),
+    }))
+    .filter(({ normalizedRoot }) => {
+      const rootForCompare = normalizedRoot.toLowerCase();
+      return normalizedPath === rootForCompare || normalizedPath.startsWith(`${rootForCompare}/`);
+    })
+    .toSorted((left, right) => right.normalizedRoot.length - left.normalizedRoot.length)[0]?.root;
+
+  return formatWorkspaceRelativePath(pathWithPosition, matchingRoot?.path ?? roots[0]?.path);
+}

@@ -10,6 +10,7 @@ import {
   type ServerProvider,
   type ScopedProjectRef,
   type ScopedThreadRef,
+  ThreadWorkspaceRoot,
   ThreadId,
 } from "@t3tools/contracts";
 import {
@@ -41,9 +42,10 @@ import { getDefaultServerModel } from "./providerModels";
 import { UnifiedSettings } from "@t3tools/contracts/settings";
 
 export const COMPOSER_DRAFT_STORAGE_KEY = "t3code:composer-drafts:v1";
-const COMPOSER_DRAFT_STORAGE_VERSION = 6;
+const COMPOSER_DRAFT_STORAGE_VERSION = 7;
 const DraftThreadEnvModeSchema = Schema.Literals(["local", "worktree"]);
 const isRuntimeMode = Schema.is(RuntimeMode);
+const isThreadWorkspaceRootArray = Schema.is(Schema.Array(ThreadWorkspaceRoot));
 export type DraftThreadEnvMode = typeof DraftThreadEnvModeSchema.Type;
 
 export const DraftId = Schema.String.pipe(Schema.brand("DraftId"));
@@ -165,6 +167,7 @@ const PersistedDraftThreadState = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
+  attachedWorkspaceRoots: Schema.optionalKey(Schema.Array(ThreadWorkspaceRoot)),
   envMode: DraftThreadEnvModeSchema,
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
@@ -225,6 +228,7 @@ export interface DraftSessionState {
   interactionMode: ProviderInteractionMode;
   branch: string | null;
   worktreePath: string | null;
+  attachedWorkspaceRoots?: ThreadWorkspaceRoot[];
   envMode: DraftThreadEnvMode;
   promotedTo?: ScopedThreadRef | null;
 }
@@ -289,6 +293,7 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
+      attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
     },
   ) => void;
   /** Creates or updates the draft session tracked for a concrete project ref. */
@@ -303,6 +308,7 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
+      attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
     },
   ) => void;
   /** Updates mutable draft-session metadata without touching composer content. */
@@ -316,6 +322,7 @@ interface ComposerDraftStoreState {
       envMode?: DraftThreadEnvMode;
       runtimeMode?: RuntimeMode;
       interactionMode?: ProviderInteractionMode;
+      attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
     },
   ) => void;
   clearProjectDraftThreadId: (projectRef: ScopedProjectRef) => void;
@@ -1034,6 +1041,7 @@ function createDraftThreadState(
     envMode?: DraftThreadEnvMode;
     runtimeMode?: RuntimeMode;
     interactionMode?: ProviderInteractionMode;
+    attachedWorkspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   },
 ): DraftThreadState {
   const projectChanged =
@@ -1052,6 +1060,12 @@ function createDraftThreadState(
         ? null
         : (existingThread?.branch ?? null)
       : (options.branch ?? null);
+  const nextAttachedWorkspaceRoots =
+    options?.attachedWorkspaceRoots === undefined
+      ? projectChanged
+        ? []
+        : [...(existingThread?.attachedWorkspaceRoots ?? [])]
+      : [...options.attachedWorkspaceRoots];
   return {
     threadId,
     environmentId: projectRef.environmentId,
@@ -1063,6 +1077,7 @@ function createDraftThreadState(
       options?.interactionMode ?? existingThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
     branch: nextBranch,
     worktreePath: nextWorktreePath,
+    attachedWorkspaceRoots: nextAttachedWorkspaceRoots,
     envMode:
       options?.envMode ??
       (nextWorktreePath
@@ -1088,6 +1103,28 @@ function isDraftThreadPromoting(draftThread: DraftThreadState | null | undefined
   return draftThread?.promotedTo !== null && draftThread?.promotedTo !== undefined;
 }
 
+function workspaceRootsEqual(
+  left: ReadonlyArray<ThreadWorkspaceRoot> | undefined,
+  right: ReadonlyArray<ThreadWorkspaceRoot> | undefined,
+): boolean {
+  const leftRoots = left ?? [];
+  const rightRoots = right ?? [];
+  return (
+    leftRoots.length === rightRoots.length &&
+    leftRoots.every((leftRoot, index) => {
+      const rightRoot = rightRoots[index];
+      return (
+        rightRoot !== undefined &&
+        leftRoot.id === rightRoot.id &&
+        leftRoot.label === rightRoot.label &&
+        leftRoot.path === rightRoot.path &&
+        leftRoot.access === rightRoot.access &&
+        leftRoot.createdAt === rightRoot.createdAt
+      );
+    })
+  );
+}
+
 function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThreadState): boolean {
   return (
     !!left &&
@@ -1100,6 +1137,7 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     left.interactionMode === right.interactionMode &&
     left.branch === right.branch &&
     left.worktreePath === right.worktreePath &&
+    workspaceRootsEqual(left.attachedWorkspaceRoots, right.attachedWorkspaceRoots) &&
     left.envMode === right.envMode &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
@@ -1196,6 +1234,11 @@ function normalizePersistedDraftThreads(
       const branch = candidateDraftThread.branch;
       const worktreePath = candidateDraftThread.worktreePath;
       const normalizedWorktreePath = typeof worktreePath === "string" ? worktreePath : null;
+      const attachedWorkspaceRoots = isThreadWorkspaceRootArray(
+        candidateDraftThread.attachedWorkspaceRoots,
+      )
+        ? candidateDraftThread.attachedWorkspaceRoots
+        : [];
       const promotedToCandidate = candidateDraftThread.promotedTo;
       const promotedToRecord =
         promotedToCandidate && typeof promotedToCandidate === "object"
@@ -1241,6 +1284,7 @@ function normalizePersistedDraftThreads(
             : DEFAULT_INTERACTION_MODE,
         branch: typeof branch === "string" ? branch : null,
         worktreePath: normalizedWorktreePath,
+        attachedWorkspaceRoots,
         envMode: normalizeDraftThreadEnvMode(candidateDraftThread.envMode, normalizedWorktreePath),
         promotedTo,
       };
@@ -1286,6 +1330,7 @@ function normalizePersistedDraftThreads(
           interactionMode: DEFAULT_INTERACTION_MODE,
           branch: null,
           worktreePath: null,
+          attachedWorkspaceRoots: [],
           envMode: "local",
           promotedTo: null,
         };
@@ -1795,6 +1840,7 @@ function toHydratedDraftThreadState(
     interactionMode: persistedDraftThread.interactionMode,
     branch: persistedDraftThread.branch,
     worktreePath: persistedDraftThread.worktreePath,
+    attachedWorkspaceRoots: [...(persistedDraftThread.attachedWorkspaceRoots ?? [])],
     envMode: persistedDraftThread.envMode,
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(
@@ -1981,6 +2027,12 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
                   ? null
                   : existing.branch
                 : (options.branch ?? null);
+            const nextAttachedWorkspaceRoots =
+              options.attachedWorkspaceRoots === undefined
+                ? projectChanged
+                  ? []
+                  : (existing.attachedWorkspaceRoots ?? [])
+                : [...options.attachedWorkspaceRoots];
             const nextDraftThread: DraftThreadState = {
               threadId: existing.threadId,
               environmentId: nextProjectRef.environmentId,
@@ -1994,6 +2046,7 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               interactionMode: options.interactionMode ?? existing.interactionMode,
               branch: nextBranch,
               worktreePath: nextWorktreePath,
+              attachedWorkspaceRoots: nextAttachedWorkspaceRoots,
               envMode:
                 options.envMode ??
                 (nextWorktreePath
@@ -2012,6 +2065,10 @@ const composerDraftStore = create<ComposerDraftStoreState>()(
               nextDraftThread.interactionMode === existing.interactionMode &&
               nextDraftThread.branch === existing.branch &&
               nextDraftThread.worktreePath === existing.worktreePath &&
+              workspaceRootsEqual(
+                nextDraftThread.attachedWorkspaceRoots,
+                existing.attachedWorkspaceRoots,
+              ) &&
               nextDraftThread.envMode === existing.envMode &&
               scopedThreadRefsEqual(nextDraftThread.promotedTo, existing.promotedTo);
             if (isUnchanged) {

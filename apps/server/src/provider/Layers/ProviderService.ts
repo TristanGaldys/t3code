@@ -21,6 +21,7 @@ import {
   ProviderStopSessionInput,
   type ProviderRuntimeEvent,
   type ProviderSession,
+  ThreadWorkspaceRoot,
 } from "@t3tools/contracts";
 import { Effect, Layer, Option, PubSub, Schema, SchemaIssue, Stream } from "effect";
 
@@ -109,6 +110,7 @@ function toRuntimePayloadFromSession(
   return {
     cwd: session.cwd ?? null,
     model: session.model ?? null,
+    workspaceRoots: session.workspaceRoots ?? null,
     activeTurnId: session.activeTurnId ?? null,
     lastError: session.lastError ?? null,
     ...(extra?.modelSelection !== undefined ? { modelSelection: extra.modelSelection } : {}),
@@ -139,6 +141,16 @@ function readPersistedCwd(
   if (typeof rawCwd !== "string") return undefined;
   const trimmed = rawCwd.trim();
   return trimmed.length > 0 ? trimmed : undefined;
+}
+
+function readPersistedWorkspaceRoots(
+  runtimePayload: ProviderRuntimeBinding["runtimePayload"],
+): ReadonlyArray<typeof ThreadWorkspaceRoot.Type> | undefined {
+  if (!runtimePayload || typeof runtimePayload !== "object" || Array.isArray(runtimePayload)) {
+    return undefined;
+  }
+  const raw = "workspaceRoots" in runtimePayload ? runtimePayload.workspaceRoots : undefined;
+  return Schema.is(Schema.Array(ThreadWorkspaceRoot))(raw) ? raw : undefined;
 }
 
 const makeProviderService = Effect.fn("makeProviderService")(function* (
@@ -238,11 +250,13 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
 
       const persistedCwd = readPersistedCwd(input.binding.runtimePayload);
       const persistedModelSelection = readPersistedModelSelection(input.binding.runtimePayload);
+      const persistedWorkspaceRoots = readPersistedWorkspaceRoots(input.binding.runtimePayload);
 
       const resumed = yield* adapter.startSession({
         threadId: input.binding.threadId,
         provider: input.binding.provider,
         ...(persistedCwd ? { cwd: persistedCwd } : {}),
+        ...(persistedWorkspaceRoots ? { workspaceRoots: persistedWorkspaceRoots } : {}),
         ...(persistedModelSelection ? { modelSelection: persistedModelSelection } : {}),
         ...(hasResumeCursor ? { resumeCursor: input.binding.resumeCursor } : {}),
         runtimeMode: input.binding.runtimeMode ?? "full-access",
@@ -379,6 +393,11 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
           (persistedBinding?.provider === input.provider
             ? readPersistedCwd(persistedBinding.runtimePayload)
             : undefined);
+        const effectiveWorkspaceRoots =
+          input.workspaceRoots ??
+          (persistedBinding?.provider === input.provider
+            ? readPersistedWorkspaceRoots(persistedBinding.runtimePayload)
+            : undefined);
         yield* Effect.annotateCurrentSpan({
           "provider.resume_cursor.source":
             input.resumeCursor !== undefined
@@ -399,6 +418,9 @@ const makeProviderService = Effect.fn("makeProviderService")(function* (
         const session = yield* adapter.startSession({
           ...input,
           ...(effectiveCwd !== undefined ? { cwd: effectiveCwd } : {}),
+          ...(effectiveWorkspaceRoots !== undefined
+            ? { workspaceRoots: effectiveWorkspaceRoots }
+            : {}),
           ...(effectiveResumeCursor !== undefined ? { resumeCursor: effectiveResumeCursor } : {}),
         });
 

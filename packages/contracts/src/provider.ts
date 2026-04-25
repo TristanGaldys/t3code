@@ -21,6 +21,7 @@ import {
   ProviderSandboxMode,
   ProviderUserInputAnswers,
   RuntimeMode,
+  ThreadWorkspaceRoot,
 } from "./orchestration.ts";
 
 const ProviderSessionStatus = Schema.Literals([
@@ -36,6 +37,7 @@ export const ProviderSession = Schema.Struct({
   status: ProviderSessionStatus,
   runtimeMode: RuntimeMode,
   cwd: Schema.optional(TrimmedNonEmptyString),
+  workspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
   model: Schema.optional(TrimmedNonEmptyString),
   threadId: ThreadId,
   resumeCursor: Schema.optional(Schema.Unknown),
@@ -50,6 +52,7 @@ export const ProviderSessionStartInput = Schema.Struct({
   threadId: ThreadId,
   provider: Schema.optional(ProviderKind),
   cwd: Schema.optional(TrimmedNonEmptyString),
+  workspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
   modelSelection: Schema.optional(ModelSelection),
   resumeCursor: Schema.optional(Schema.Unknown),
   approvalPolicy: Schema.optional(ProviderApprovalPolicy),
@@ -68,6 +71,7 @@ export const ProviderSendTurnInput = Schema.Struct({
   ),
   modelSelection: Schema.optional(ModelSelection),
   interactionMode: Schema.optional(ProviderInteractionMode),
+  workspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
 });
 export type ProviderSendTurnInput = typeof ProviderSendTurnInput.Type;
 

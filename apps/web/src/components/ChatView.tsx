@@ -2600,6 +2600,7 @@ export default function ChatView(props: ChatViewProps) {
                       interactionMode,
                       branch: activeThreadBranch,
                       worktreePath: activeThread.worktreePath,
+                      attachedWorkspaceRoots: activeThread.attachedWorkspaceRoots ?? [],
                       createdAt: activeThread.createdAt,
                     },
                   }
@@ -3053,6 +3054,7 @@ export default function ChatView(props: ChatViewProps) {
         interactionMode: "default",
         branch: activeThreadBranch,
         worktreePath: activeThread.worktreePath,
+        attachedWorkspaceRoots: activeThread.attachedWorkspaceRoots ?? [],
         createdAt,
       })
       .then(() => {

@@ -46,6 +46,7 @@ export function buildLocalDraftThread(
     latestTurn: null,
     branch: draftThread.branch,
     worktreePath: draftThread.worktreePath,
+    attachedWorkspaceRoots: [...(draftThread.attachedWorkspaceRoots ?? [])],
     turnDiffSummaries: [],
     activities: [],
     proposedPlans: [],

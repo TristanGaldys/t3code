@@ -14,6 +14,7 @@ import {
   ThreadId,
   TrimmedNonEmptyString,
   TurnId,
+  WorkspaceRootId,
 } from "./baseSchemas.ts";
 
 export const ORCHESTRATION_WS_METHODS = {
@@ -161,6 +162,18 @@ export const ProjectScript = Schema.Struct({
 });
 export type ProjectScript = typeof ProjectScript.Type;
 
+export const WorkspaceRootAccess = Schema.Literals(["reference", "editable"]);
+export type WorkspaceRootAccess = typeof WorkspaceRootAccess.Type;
+
+export const ThreadWorkspaceRoot = Schema.Struct({
+  id: WorkspaceRootId,
+  label: TrimmedNonEmptyString.check(Schema.isMaxLength(64)),
+  path: TrimmedNonEmptyString,
+  access: WorkspaceRootAccess.pipe(Schema.withDecodingDefault(Effect.succeed("reference"))),
+  createdAt: IsoDateTime,
+});
+export type ThreadWorkspaceRoot = typeof ThreadWorkspaceRoot.Type;
+
 export const OrchestrationProject = Schema.Struct({
   id: ProjectId,
   title: TrimmedNonEmptyString,
@@ -234,6 +247,8 @@ export type OrchestrationSession = typeof OrchestrationSession.Type;
 
 export const OrchestrationCheckpointFile = Schema.Struct({
   path: TrimmedNonEmptyString,
+  rootId: Schema.optional(WorkspaceRootId),
+  rootLabel: Schema.optional(TrimmedNonEmptyString.check(Schema.isMaxLength(64))),
   kind: TrimmedNonEmptyString,
   additions: NonNegativeInt,
   deletions: NonNegativeInt,
@@ -304,6 +319,7 @@ export const OrchestrationThread = Schema.Struct({
   ),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  attachedWorkspaceRoots: Schema.optionalKey(Schema.Array(ThreadWorkspaceRoot)),
   latestTurn: Schema.NullOr(OrchestrationLatestTurn),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -350,6 +366,7 @@ export const OrchestrationThreadShell = Schema.Struct({
   ),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  attachedWorkspaceRoots: Schema.optionalKey(Schema.Array(ThreadWorkspaceRoot)),
   latestTurn: Schema.NullOr(OrchestrationLatestTurn),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
@@ -455,6 +472,7 @@ const ThreadCreateCommand = Schema.Struct({
   ),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  attachedWorkspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
   createdAt: IsoDateTime,
 });
 
@@ -486,6 +504,14 @@ const ThreadMetaUpdateCommand = Schema.Struct({
   worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
 });
 
+const ThreadWorkspaceRootsSetCommand = Schema.Struct({
+  type: Schema.Literal("thread.workspace-roots.set"),
+  commandId: CommandId,
+  threadId: ThreadId,
+  attachedWorkspaceRoots: Schema.Array(ThreadWorkspaceRoot).check(Schema.isMaxLength(8)),
+  createdAt: IsoDateTime,
+});
+
 const ThreadRuntimeModeSetCommand = Schema.Struct({
   type: Schema.Literal("thread.runtime-mode.set"),
   commandId: CommandId,
@@ -510,6 +536,7 @@ const ThreadTurnStartBootstrapCreateThread = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  attachedWorkspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
   createdAt: IsoDateTime,
 });
 
@@ -617,6 +644,7 @@ const DispatchableClientOrchestrationCommand = Schema.Union([
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
+  ThreadWorkspaceRootsSetCommand,
   ThreadRuntimeModeSetCommand,
   ThreadInteractionModeSetCommand,
   ThreadTurnStartCommand,
@@ -638,6 +666,7 @@ export const ClientOrchestrationCommand = Schema.Union([
   ThreadArchiveCommand,
   ThreadUnarchiveCommand,
   ThreadMetaUpdateCommand,
+  ThreadWorkspaceRootsSetCommand,
   ThreadRuntimeModeSetCommand,
   ThreadInteractionModeSetCommand,
   ClientThreadTurnStartCommand,
@@ -740,6 +769,7 @@ export const OrchestrationEventType = Schema.Literals([
   "thread.archived",
   "thread.unarchived",
   "thread.meta-updated",
+  "thread.workspace-roots-set",
   "thread.runtime-mode-set",
   "thread.interaction-mode-set",
   "thread.message-sent",
@@ -798,6 +828,7 @@ export const ThreadCreatedPayload = Schema.Struct({
   ),
   branch: Schema.NullOr(TrimmedNonEmptyString),
   worktreePath: Schema.NullOr(TrimmedNonEmptyString),
+  attachedWorkspaceRoots: Schema.optionalKey(Schema.Array(ThreadWorkspaceRoot)),
   createdAt: IsoDateTime,
   updatedAt: IsoDateTime,
 });
@@ -824,6 +855,12 @@ export const ThreadMetaUpdatedPayload = Schema.Struct({
   modelSelection: Schema.optional(ModelSelection),
   branch: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
   worktreePath: Schema.optional(Schema.NullOr(TrimmedNonEmptyString)),
+  updatedAt: IsoDateTime,
+});
+
+export const ThreadWorkspaceRootsSetPayload = Schema.Struct({
+  threadId: ThreadId,
+  attachedWorkspaceRoots: Schema.Array(ThreadWorkspaceRoot).check(Schema.isMaxLength(8)),
   updatedAt: IsoDateTime,
 });
 
@@ -989,6 +1026,11 @@ export const OrchestrationEvent = Schema.Union([
     ...EventBaseFields,
     type: Schema.Literal("thread.meta-updated"),
     payload: ThreadMetaUpdatedPayload,
+  }),
+  Schema.Struct({
+    ...EventBaseFields,
+    type: Schema.Literal("thread.workspace-roots-set"),
+    payload: ThreadWorkspaceRootsSetPayload,
   }),
   Schema.Struct({
     ...EventBaseFields,

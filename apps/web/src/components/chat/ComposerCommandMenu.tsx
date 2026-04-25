@@ -28,6 +28,7 @@ export type ComposerCommandItem =
       pathKind: ProjectEntry["kind"];
       label: string;
       description: string;
+      rootLabel?: string;
     }
   | {
       id: string;

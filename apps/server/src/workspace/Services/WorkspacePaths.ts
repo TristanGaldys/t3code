@@ -8,6 +8,7 @@
  */
 import { Schema, Context } from "effect";
 import type { Effect } from "effect";
+import { ThreadWorkspaceRoot } from "@t3tools/contracts";
 
 export class WorkspaceRootNotExistsError extends Schema.TaggedErrorClass<WorkspaceRootNotExistsError>()(
   "WorkspaceRootNotExistsError",
@@ -57,11 +58,19 @@ export class WorkspacePathOutsideRootError extends Schema.TaggedErrorClass<Works
   }
 }
 
+export class WorkspaceAttachedRootsInvalidError extends Schema.TaggedErrorClass<WorkspaceAttachedRootsInvalidError>()(
+  "WorkspaceAttachedRootsInvalidError",
+  {
+    message: Schema.String,
+  },
+) {}
+
 export const WorkspacePathsError = Schema.Union([
   WorkspaceRootNotExistsError,
   WorkspaceRootCreateFailedError,
   WorkspaceRootNotDirectoryError,
   WorkspacePathOutsideRootError,
+  WorkspaceAttachedRootsInvalidError,
 ]);
 export type WorkspacePathsError = typeof WorkspacePathsError.Type;
 
@@ -91,6 +100,16 @@ export interface WorkspacePathsShape {
   }) => Effect.Effect<
     { absolutePath: string; relativePath: string },
     WorkspacePathOutsideRootError
+  >;
+
+  readonly normalizeAttachedWorkspaceRoots: (
+    roots: ReadonlyArray<ThreadWorkspaceRoot>,
+  ) => Effect.Effect<
+    ReadonlyArray<ThreadWorkspaceRoot>,
+    | WorkspaceRootNotExistsError
+    | WorkspaceRootCreateFailedError
+    | WorkspaceRootNotDirectoryError
+    | WorkspaceAttachedRootsInvalidError
   >;
 }
 

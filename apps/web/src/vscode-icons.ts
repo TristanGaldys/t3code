@@ -70,7 +70,7 @@ function toLowercaseLookup(source: Record<string, string>): Record<string, strin
 }
 
 export function basenameOfPath(pathValue: string): string {
-  const slashIndex = pathValue.lastIndexOf("/");
+  const slashIndex = Math.max(pathValue.lastIndexOf("/"), pathValue.lastIndexOf("\\"));
   if (slashIndex === -1) return pathValue;
   return pathValue.slice(slashIndex + 1);
 }

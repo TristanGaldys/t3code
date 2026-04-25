@@ -1,4 +1,8 @@
-import { formatWorkspaceRelativePath } from "./filePathDisplay";
+import {
+  formatMultiWorkspaceRelativePath,
+  formatWorkspaceRelativePath,
+  type WorkspacePathRoot,
+} from "./filePathDisplay";
 import { resolvePathLinkTarget, splitPathAndPosition } from "./terminal-links";
 
 const WINDOWS_DRIVE_PATH_PATTERN = /^[A-Za-z]:[\\/]/;
@@ -122,6 +126,7 @@ function hasExternalScheme(path: string): boolean {
 export function resolveMarkdownFileLinkTarget(
   href: string | undefined,
   cwd?: string,
+  workspaceRoots?: ReadonlyArray<WorkspacePathRoot>,
 ): string | null {
   if (!href) return null;
   const rawHref = href.trim();
@@ -151,6 +156,17 @@ export function resolveMarkdownFileLinkTarget(
   }
 
   if (!cwd) return null;
+  if (workspaceRoots && workspaceRoots.length > 0) {
+    const labelPrefixRoot = workspaceRoots.find((root) =>
+      pathWithPosition.toLowerCase().startsWith(`${root.label.toLowerCase()}/`),
+    );
+    if (labelPrefixRoot) {
+      return resolvePathLinkTarget(
+        pathWithPosition.slice(labelPrefixRoot.label.length + 1),
+        labelPrefixRoot.path,
+      );
+    }
+  }
   return resolvePathLinkTarget(pathWithPosition, cwd);
 }
 
@@ -162,8 +178,9 @@ function basenameOfPath(path: string): string {
 export function resolveMarkdownFileLinkMeta(
   href: string | undefined,
   cwd?: string,
+  workspaceRoots?: ReadonlyArray<WorkspacePathRoot>,
 ): MarkdownFileLinkMeta | null {
-  const targetPath = resolveMarkdownFileLinkTarget(href, cwd);
+  const targetPath = resolveMarkdownFileLinkTarget(href, cwd, workspaceRoots);
   if (!targetPath) return null;
 
   const { path, line, column } = splitPathAndPosition(targetPath);
@@ -175,7 +192,10 @@ export function resolveMarkdownFileLinkMeta(
   return {
     filePath: path,
     targetPath,
-    displayPath: formatWorkspaceRelativePath(targetPath, cwd),
+    displayPath:
+      workspaceRoots && workspaceRoots.length > 0
+        ? formatMultiWorkspaceRelativePath(targetPath, workspaceRoots)
+        : formatWorkspaceRelativePath(targetPath, cwd),
     basename: basenameOfPath(path),
     ...(lineNumber !== undefined ? { line: lineNumber } : {}),
     ...(columnNumber !== undefined ? { column: columnNumber } : {}),
