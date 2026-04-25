@@ -95,6 +95,26 @@ describe("ProviderSessionStartInput", () => {
       expect(getOptionValue(parsed.modelSelection.options, "fastMode")).toBe(true);
     }
   });
+
+  it("accepts kimi provider with reasoning option", () => {
+    const parsed = decodeProviderSessionStartInput({
+      threadId: "thread-1",
+      provider: "kimi",
+      cwd: "/tmp/workspace",
+      runtimeMode: "full-access",
+      modelSelection: {
+        provider: "kimi",
+        model: "kimi-for-coding",
+        options: [{ id: "reasoning", value: "medium" }],
+      },
+    });
+    expect(parsed.provider).toBe("kimi");
+    expect(parsed.modelSelection?.provider).toBe("kimi");
+    expect(parsed.modelSelection?.model).toBe("kimi-for-coding");
+    if (parsed.modelSelection?.provider === "kimi") {
+      expect(getOptionValue(parsed.modelSelection.options, "reasoning")).toBe("medium");
+    }
+  });
 });
 
 describe("ProviderSendTurnInput", () => {

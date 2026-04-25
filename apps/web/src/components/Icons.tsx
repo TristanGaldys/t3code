@@ -578,6 +578,17 @@ export const OpenCodeIcon: Icon = (props) => (
   </svg>
 );
 
+export const KimiIcon: Icon = ({ className, ...props }) => (
+  <svg
+    {...props}
+    viewBox="0 0 64 64"
+    className={cn("fill-[#1F2937] dark:fill-[#F5F5F5]", className)}
+  >
+    <path d="M32 6a26 26 0 1 0 0 52 26 26 0 0 0 0-52Zm0 5a21 21 0 1 1 0 42 21 21 0 0 1 0-42Z" />
+    <path d="M20 22h5v20h-5V22Zm9 0h5v8.5l7.2-8.5h6l-8 9.5 8.5 10.5h-6.2L30.3 33.8 29 35.4V42h-5V22h5Z" />
+  </svg>
+);
+
 export const GithubCopilotIcon: Icon = ({ className, ...props }) => (
   <svg
     {...props}

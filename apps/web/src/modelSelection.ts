@@ -159,6 +159,12 @@ export function getCustomModelOptionsByProvider(
       "opencode",
       selectedProvider === "opencode" ? selectedModel : undefined,
     ),
+    kimi: getAppModelOptions(
+      settings,
+      providers,
+      "kimi",
+      selectedProvider === "kimi" ? selectedModel : undefined,
+    ),
   };
 }
 

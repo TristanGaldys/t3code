@@ -41,9 +41,20 @@ const PICKER_TOOLTIP_CLASS = "max-w-64 text-balance font-normal leading-snug";
 export const ModelPickerSidebar = memo(function ModelPickerSidebar(props: {
   selectedProvider: ProviderKind | "favorites";
   onSelectProvider: (provider: ProviderKind | "favorites") => void;
+  onSelectProviderModel?: (provider: ProviderKind, model: string) => void;
   providers?: ReadonlyArray<ServerProvider>;
 }) {
   const handleProviderClick = (provider: ProviderKind | "favorites") => {
+    if (provider !== "favorites" && props.onSelectProviderModel) {
+      const liveProvider = props.providers
+        ? getProviderSnapshot(props.providers, provider)
+        : undefined;
+      const singleModel =
+        liveProvider && liveProvider.models.length === 1 ? liveProvider.models[0] : undefined;
+      if (liveProvider?.status === "ready" && singleModel) {
+        props.onSelectProviderModel(provider, singleModel.slug);
+      }
+    }
     props.onSelectProvider(provider);
   };
 

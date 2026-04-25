@@ -149,6 +149,13 @@ const PROVIDER_SETTINGS: readonly InstallProviderSettings[] = [
     serverPasswordDescription:
       "If your OpenCode server requires authentication, enter the password here. NOTE: Stored in plain text on disk",
   },
+  {
+    provider: "kimi",
+    title: "Kimi",
+    badgeLabel: "Early Access",
+    binaryPlaceholder: "Kimi binary path",
+    binaryDescription: "Path to the Kimi CLI binary (install via `pip install kimi-code`)",
+  },
 ] as const;
 
 const PROVIDER_STATUS_STYLES = {
@@ -566,6 +573,10 @@ export function GeneralSettingsPanel() {
         DEFAULT_UNIFIED_SETTINGS.providers.opencode.serverPassword ||
       settings.providers.opencode.customModels.length > 0,
     ),
+    kimi: Boolean(
+      settings.providers.kimi.binaryPath !== DEFAULT_UNIFIED_SETTINGS.providers.kimi.binaryPath ||
+      settings.providers.kimi.customModels.length > 0,
+    ),
   });
   const [customModelInputByProvider, setCustomModelInputByProvider] = useState<
     Record<ProviderKind, string>
@@ -574,6 +585,7 @@ export function GeneralSettingsPanel() {
     claudeAgent: "",
     cursor: "",
     opencode: "",
+    kimi: "",
   });
   const [customModelErrorByProvider, setCustomModelErrorByProvider] = useState<
     Partial<Record<ProviderKind, string | null>>

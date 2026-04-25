@@ -24,6 +24,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
   showNewBadge?: boolean;
   jumpLabel?: string | null;
   onToggleFavorite: () => void;
+  onSelectModel: () => void;
 }) {
   const ProviderIcon = PROVIDER_ICON_BY_PROVIDER[props.provider];
 
@@ -37,6 +38,7 @@ export const ModelListRow = memo(function ModelListRow(props: {
         "w-full cursor-pointer rounded px-3 py-2 transition-colors group",
         "data-highlighted:bg-muted data-selected:bg-accent data-selected:text-foreground",
       )}
+      onClick={props.onSelectModel}
     >
       <Tooltip>
         <TooltipTrigger
@@ -48,6 +50,9 @@ export const ModelListRow = memo(function ModelListRow(props: {
                 props.onToggleFavorite();
               }}
               onKeyDown={(event) => {
+                event.stopPropagation();
+              }}
+              onPointerDown={(event) => {
                 event.stopPropagation();
               }}
               type="button"
