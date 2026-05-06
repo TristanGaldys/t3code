@@ -13,6 +13,8 @@ import * as nodePath from "node:path";
 import {
   ApprovalRequestId,
   EventId,
+  ProviderDriverKind,
+  ProviderInstanceId,
   type ProviderApprovalDecision,
   type ProviderRuntimeEvent,
   type ProviderSession,
@@ -68,10 +70,11 @@ import {
 import { KimiAdapter, type KimiAdapterShape } from "../Services/KimiAdapter.ts";
 import { type EventNdjsonLogger, makeEventNdjsonLogger } from "./EventNdjsonLogger.ts";
 
-const PROVIDER = "kimi" as const;
+const DRIVER_KIND = ProviderDriverKind.make("kimi");
 const KIMI_RESUME_VERSION = 1 as const;
 
 export interface KimiAdapterLiveOptions {
+  readonly instanceId?: typeof ProviderInstanceId.Type;
   readonly nativeEventLogPath?: string;
   readonly nativeEventLogger?: EventNdjsonLogger;
 }
@@ -147,8 +150,9 @@ function selectAutoApprovedPermissionOption(
   return undefined;
 }
 
-function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
+export function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
   return Effect.gen(function* () {
+    const boundInstanceId = options?.instanceId ?? ProviderInstanceId.make("kimi");
     const fileSystem = yield* FileSystem.FileSystem;
     const childProcessSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
     const serverConfig = yield* Effect.service(ServerConfig);
@@ -210,7 +214,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             event: {
               id: crypto.randomUUID(),
               kind: "notification",
-              provider: PROVIDER,
+              provider: DRIVER_KIND,
               createdAt: observedAt,
               method,
               threadId,
@@ -227,7 +231,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
       const ctx = sessions.get(threadId);
       if (!ctx || ctx.stopped) {
         return Effect.fail(
-          new ProviderAdapterSessionNotFoundError({ provider: PROVIDER, threadId }),
+          new ProviderAdapterSessionNotFoundError({ provider: DRIVER_KIND, threadId }),
         );
       }
       return Effect.succeed(ctx);
@@ -247,7 +251,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         yield* offerRuntimeEvent({
           type: "session.exited",
           ...(yield* makeEventStamp()),
-          provider: PROVIDER,
+          provider: DRIVER_KIND,
           threadId: ctx.threadId,
           payload: { exitKind: "graceful" },
         });
@@ -257,16 +261,16 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
       withThreadLock(
         input.threadId,
         Effect.gen(function* () {
-          if (input.provider !== undefined && input.provider !== PROVIDER) {
+          if (input.provider !== undefined && input.provider !== DRIVER_KIND) {
             return yield* new ProviderAdapterValidationError({
-              provider: PROVIDER,
+              provider: DRIVER_KIND,
               operation: "startSession",
-              issue: `Expected provider '${PROVIDER}' but received '${input.provider}'.`,
+              issue: `Expected provider '${DRIVER_KIND}' but received '${input.provider}'.`,
             });
           }
           if (!input.cwd?.trim()) {
             return yield* new ProviderAdapterValidationError({
-              provider: PROVIDER,
+              provider: DRIVER_KIND,
               operation: "startSession",
               issue: "cwd is required and must be non-empty.",
             });
@@ -274,7 +278,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
 
           const cwd = nodePath.resolve(input.cwd.trim());
           const kimiModelSelection =
-            input.modelSelection?.provider === "kimi" ? input.modelSelection : undefined;
+            input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
           const existing = sessions.get(input.threadId);
           if (existing && !existing.stopped) {
             yield* stopSessionInternal(existing);
@@ -285,7 +289,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             Effect.mapError(
               (error) =>
                 new ProviderAdapterProcessError({
-                  provider: PROVIDER,
+                  provider: DRIVER_KIND,
                   threadId: input.threadId,
                   detail: error.message,
                   cause: error,
@@ -305,7 +309,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
           const resumeSessionId = parseKimiResume(input.resumeCursor)?.sessionId;
           const acpNativeLoggers = makeAcpNativeLoggers({
             nativeEventLogger,
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             threadId: input.threadId,
           });
 
@@ -321,7 +325,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             Effect.mapError(
               (cause) =>
                 new ProviderAdapterProcessError({
-                  provider: PROVIDER,
+                  provider: DRIVER_KIND,
                   threadId: input.threadId,
                   detail: cause.message,
                   cause,
@@ -360,7 +364,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                 yield* offerRuntimeEvent(
                   makeAcpRequestOpenedEvent({
                     stamp: yield* makeEventStamp(),
-                    provider: PROVIDER,
+                    provider: DRIVER_KIND,
                     threadId: input.threadId,
                     turnId: ctx?.activeTurnId,
                     requestId: runtimeRequestId,
@@ -377,7 +381,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                 yield* offerRuntimeEvent(
                   makeAcpRequestResolvedEvent({
                     stamp: yield* makeEventStamp(),
-                    provider: PROVIDER,
+                    provider: DRIVER_KIND,
                     threadId: input.threadId,
                     turnId: ctx?.activeTurnId,
                     requestId: runtimeRequestId,
@@ -399,7 +403,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             return yield* acp.start();
           }).pipe(
             Effect.mapError((error) =>
-              mapAcpToAdapterError(PROVIDER, input.threadId, "session/start", error),
+              mapAcpToAdapterError(DRIVER_KIND, input.threadId, "session/start", error),
             ),
           );
 
@@ -413,7 +417,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
               selections: kimiModelSelection.options,
               mapError: ({ cause, step, configId }) =>
                 mapAcpToAdapterError(
-                  PROVIDER,
+                  DRIVER_KIND,
                   input.threadId,
                   step === "set-config-option"
                     ? `session/set_config_option:${configId ?? ""}`
@@ -425,7 +429,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
 
           const now = yield* nowIso;
           const session: ProviderSession = {
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             status: "ready",
             runtimeMode: input.runtimeMode,
             cwd,
@@ -464,7 +468,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                     yield* offerRuntimeEvent(
                       makeAcpAssistantItemEvent({
                         stamp: yield* makeEventStamp(),
-                        provider: PROVIDER,
+                        provider: DRIVER_KIND,
                         threadId: ctx.threadId,
                         turnId: ctx.activeTurnId,
                         itemId: event.itemId,
@@ -476,7 +480,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                     yield* offerRuntimeEvent(
                       makeAcpAssistantItemEvent({
                         stamp: yield* makeEventStamp(),
-                        provider: PROVIDER,
+                        provider: DRIVER_KIND,
                         threadId: ctx.threadId,
                         turnId: ctx.activeTurnId,
                         itemId: event.itemId,
@@ -502,7 +506,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                     yield* offerRuntimeEvent(
                       makeAcpToolCallEvent({
                         stamp: yield* makeEventStamp(),
-                        provider: PROVIDER,
+                        provider: DRIVER_KIND,
                         threadId: ctx.threadId,
                         turnId: ctx.activeTurnId,
                         toolCall: event.toolCall,
@@ -520,7 +524,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
                     yield* offerRuntimeEvent(
                       makeAcpContentDeltaEvent({
                         stamp: yield* makeEventStamp(),
-                        provider: PROVIDER,
+                        provider: DRIVER_KIND,
                         threadId: ctx.threadId,
                         turnId: ctx.activeTurnId,
                         ...(event.itemId ? { itemId: event.itemId } : {}),
@@ -541,21 +545,21 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
           yield* offerRuntimeEvent({
             type: "session.started",
             ...(yield* makeEventStamp()),
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             threadId: input.threadId,
             payload: { resume: started.initializeResult },
           });
           yield* offerRuntimeEvent({
             type: "session.state.changed",
             ...(yield* makeEventStamp()),
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             threadId: input.threadId,
             payload: { state: "ready", reason: "Kimi ACP session ready" },
           });
           yield* offerRuntimeEvent({
             type: "thread.started",
             ...(yield* makeEventStamp()),
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             threadId: input.threadId,
             payload: { providerThreadId: started.sessionId },
           });
@@ -569,7 +573,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         const ctx = yield* requireSession(input.threadId);
         const turnId = TurnId.make(crypto.randomUUID());
         const turnModelSelection =
-          input.modelSelection?.provider === "kimi" ? input.modelSelection : undefined;
+          input.modelSelection?.instanceId === boundInstanceId ? input.modelSelection : undefined;
         const model = turnModelSelection?.model ?? ctx.session.model;
         const resolvedModel = resolveKimiAcpBaseModelId(model);
 
@@ -580,7 +584,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             selections: turnModelSelection.options,
             mapError: ({ cause, step, configId }) =>
               mapAcpToAdapterError(
-                PROVIDER,
+                DRIVER_KIND,
                 input.threadId,
                 step === "set-config-option"
                   ? `session/set_config_option:${configId ?? ""}`
@@ -600,7 +604,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         yield* offerRuntimeEvent({
           type: "turn.started",
           ...(yield* makeEventStamp()),
-          provider: PROVIDER,
+          provider: DRIVER_KIND,
           threadId: input.threadId,
           turnId,
           payload: { model: resolvedModel },
@@ -618,7 +622,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
             });
             if (!attachmentPath) {
               return yield* new ProviderAdapterRequestError({
-                provider: PROVIDER,
+                provider: DRIVER_KIND,
                 method: "session/prompt",
                 detail: `Invalid attachment id '${attachment.id}'.`,
               });
@@ -627,7 +631,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
               Effect.mapError(
                 (cause) =>
                   new ProviderAdapterRequestError({
-                    provider: PROVIDER,
+                    provider: DRIVER_KIND,
                     method: "session/prompt",
                     detail: cause.message,
                     cause,
@@ -644,7 +648,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
 
         if (promptParts.length === 0) {
           return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             operation: "sendTurn",
             issue: "Turn requires non-empty text or attachments.",
           });
@@ -656,7 +660,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
           })
           .pipe(
             Effect.mapError((error) =>
-              mapAcpToAdapterError(PROVIDER, input.threadId, "session/prompt", error),
+              mapAcpToAdapterError(DRIVER_KIND, input.threadId, "session/prompt", error),
             ),
           );
 
@@ -671,7 +675,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         yield* offerRuntimeEvent({
           type: "turn.completed",
           ...(yield* makeEventStamp()),
-          provider: PROVIDER,
+          provider: DRIVER_KIND,
           threadId: input.threadId,
           turnId,
           payload: {
@@ -695,7 +699,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         yield* Effect.ignore(
           ctx.acp.cancel.pipe(
             Effect.mapError((error) =>
-              mapAcpToAdapterError(PROVIDER, threadId, "session/cancel", error),
+              mapAcpToAdapterError(DRIVER_KIND, threadId, "session/cancel", error),
             ),
           ),
         );
@@ -711,7 +715,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         const pending = ctx.pendingApprovals.get(requestId);
         if (!pending) {
           return yield* new ProviderAdapterRequestError({
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             method: "session/request_permission",
             detail: `Unknown pending approval request: ${requestId}`,
           });
@@ -729,7 +733,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         const pending = ctx.pendingUserInputs.get(requestId);
         if (!pending) {
           return yield* new ProviderAdapterRequestError({
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             method: "kimi/user_input",
             detail: `Unknown pending user-input request: ${requestId}`,
           });
@@ -748,7 +752,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
         const ctx = yield* requireSession(threadId);
         if (!Number.isInteger(numTurns) || numTurns < 1) {
           return yield* new ProviderAdapterValidationError({
-            provider: PROVIDER,
+            provider: DRIVER_KIND,
             operation: "rollbackThread",
             issue: "numTurns must be an integer >= 1.",
           });
@@ -789,7 +793,7 @@ function makeKimiAdapter(options?: KimiAdapterLiveOptions) {
     const streamEvents = Stream.fromPubSub(runtimeEventPubSub);
 
     return {
-      provider: PROVIDER,
+      provider: DRIVER_KIND,
       capabilities: { sessionModelSwitch: "in-session" },
       startSession,
       sendTurn,

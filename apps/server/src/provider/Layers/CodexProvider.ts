@@ -1,21 +1,4 @@
-import {
-  DateTime,
-  Duration,
-  Effect,
-  Equal,
-  Exit,
-  Layer,
-  Option,
-  Result,
-  Schema,
-  Scope,
-  Stream,
-  Types,
-} from "effect";
-import * as SchemaIssue from "effect/SchemaIssue";
-import { homedir } from "node:os";
-import { platform } from "node:process";
-import * as nodePath from "node:path";
+import { DateTime, Duration, Effect, Layer, Option, Result, Schema, Types } from "effect";
 import { ChildProcessSpawner } from "effect/unstable/process";
 import * as CodexClient from "effect-codex-app-server/client";
 import * as CodexSchema from "effect-codex-app-server/schema";
@@ -32,17 +15,12 @@ import type {
 import { ServerSettingsError } from "@t3tools/contracts";
 
 import { createModelCapabilities } from "@t3tools/shared/model";
-
-import { makeManagedServerProvider } from "../makeManagedServerProvider.ts";
-import { buildServerProvider } from "../providerSnapshot.ts";
-import { CodexProvider } from "../Services/CodexProvider.ts";
+import { buildServerProvider, type ServerProviderDraft } from "../providerSnapshot.ts";
 import { expandHomePath } from "../../pathExpansion.ts";
-import { ServerSettingsService } from "../../serverSettings.ts";
+import { scopedSafeTeardown } from "./scopedSafeTeardown.ts";
 import packageJson from "../../../package.json" with { type: "json" };
 
-const PROVIDER = "codex" as const;
 const PROVIDER_PROBE_TIMEOUT_MS = 8_000;
-const formatSchemaIssue = SchemaIssue.makeFormatterDefault();
 const CODEX_PRESENTATION = {
   displayName: "Codex",
   showInteractionModeToggle: true,
@@ -62,15 +40,6 @@ const REASONING_EFFORT_LABELS: Record<CodexSchema.V2ModelListResponse__Reasoning
   medium: "Medium",
   high: "High",
   xhigh: "Extra High",
-};
-const REASONING_EFFORTS = new Set(Object.keys(REASONING_EFFORT_LABELS));
-
-type CodexModelCapabilityMetadata = {
-  readonly supportedReasoningEfforts: ReadonlyArray<{
-    readonly reasoningEffort: CodexSchema.V2ModelListResponse__ReasoningEffort;
-  }>;
-  readonly defaultReasoningEffort?: CodexSchema.V2ModelListResponse__ReasoningEffort;
-  readonly additionalSpeedTiers?: ReadonlyArray<string>;
 };
 
 function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["account"]) {
@@ -106,7 +75,14 @@ function codexAccountAuthLabel(account: CodexSchema.V2GetAccountResponse["accoun
   }
 }
 
-function mapCodexModelCapabilities(model: CodexModelCapabilityMetadata): ModelCapabilities {
+function codexAccountEmail(account: CodexSchema.V2GetAccountResponse["account"]) {
+  if (!account || account.type !== "chatgpt") return undefined;
+  return account.email;
+}
+
+function mapCodexModelCapabilities(
+  model: CodexSchema.V2ModelListResponse__Model,
+): ModelCapabilities {
   const reasoningOptions = model.supportedReasoningEfforts.map(({ reasoningEffort }) =>
     reasoningEffort === model.defaultReasoningEffort
       ? {
@@ -147,84 +123,22 @@ function mapCodexModelCapabilities(model: CodexModelCapabilityMetadata): ModelCa
   });
 }
 
-const toCompatibleDisplayName = (displayName: string): string =>
-  displayName.replace(/^gpt/i, "GPT").replace(/-([a-z])/g, (_, c) => "-" + c.toUpperCase());
+const toDisplayName = (model: CodexSchema.V2ModelListResponse__Model): string => {
+  // Capitalize 'gpt' to 'GPT-' and capitalize any letter following a dash
+  return model.displayName
+    .replace(/^gpt/i, "GPT") // Handle start with 'gpt' or 'GPT'
+    .replace(/-([a-z])/g, (_, c) => "-" + c.toUpperCase());
+};
 
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function isCodexReasoningEffort(
-  value: unknown,
-): value is CodexSchema.V2ModelListResponse__ReasoningEffort {
-  return typeof value === "string" && REASONING_EFFORTS.has(value);
-}
-
-function parseCompatibleReasoningEfforts(
-  value: unknown,
-): ReadonlyArray<{ readonly reasoningEffort: CodexSchema.V2ModelListResponse__ReasoningEffort }> {
-  if (!Array.isArray(value)) {
-    return [];
-  }
-
-  return value.flatMap((entry) => {
-    if (!isRecord(entry) || !isCodexReasoningEffort(entry.reasoningEffort)) {
-      return [];
-    }
-    return [{ reasoningEffort: entry.reasoningEffort }];
-  });
-}
-
-function parseCompatibleAdditionalSpeedTiers(value: unknown): ReadonlyArray<string> | undefined {
-  if (!Array.isArray(value)) {
-    return undefined;
-  }
-  return value.filter((entry): entry is string => typeof entry === "string");
-}
-
-export function parseCompatibleCodexModelListResponse(response: unknown): {
-  readonly models: ReadonlyArray<ServerProviderModel>;
-  readonly nextCursor: string | null | undefined;
-} {
-  if (!isRecord(response) || !Array.isArray(response.data)) {
-    return { models: [], nextCursor: undefined };
-  }
-
-  const models = response.data.flatMap((entry) => {
-    if (!isRecord(entry) || typeof entry.model !== "string" || entry.model.length === 0) {
-      return [];
-    }
-
-    const displayName =
-      typeof entry.displayName === "string" && entry.displayName.length > 0
-        ? entry.displayName
-        : entry.model;
-    const defaultReasoningEffort = isCodexReasoningEffort(entry.defaultReasoningEffort)
-      ? entry.defaultReasoningEffort
-      : undefined;
-    const capabilityMetadata: Types.Mutable<CodexModelCapabilityMetadata> = {
-      supportedReasoningEfforts: parseCompatibleReasoningEfforts(entry.supportedReasoningEfforts),
-    };
-    if (defaultReasoningEffort) {
-      capabilityMetadata.defaultReasoningEffort = defaultReasoningEffort;
-    }
-    const additionalSpeedTiers = parseCompatibleAdditionalSpeedTiers(entry.additionalSpeedTiers);
-    if (additionalSpeedTiers) {
-      capabilityMetadata.additionalSpeedTiers = additionalSpeedTiers;
-    }
-
-    return [
-      {
-        slug: entry.model,
-        name: toCompatibleDisplayName(displayName),
-        isCustom: false,
-        capabilities: mapCodexModelCapabilities(capabilityMetadata),
-      },
-    ];
-  });
-
-  const nextCursor = typeof response.nextCursor === "string" ? response.nextCursor : undefined;
-  return { models, nextCursor };
+function parseCodexModelListResponse(
+  response: CodexSchema.V2ModelListResponse,
+): ReadonlyArray<ServerProviderModel> {
+  return response.data.map((model) => ({
+    slug: model.model,
+    name: toDisplayName(model),
+    isCustom: false,
+    capabilities: mapCodexModelCapabilities(model),
+  }));
 }
 
 function appendCustomCodexModels(
@@ -297,41 +211,19 @@ const requestAllCodexModels = Effect.fn("requestAllCodexModels")(function* (
   let cursor: string | null | undefined = undefined;
 
   do {
-    const response = yield* client.raw.request("model/list", cursor ? { cursor } : {});
-    const parsed = parseCompatibleCodexModelListResponse(response);
-    models.push(...parsed.models);
-    cursor = parsed.nextCursor;
+    const response: CodexSchema.V2ModelListResponse = yield* client.request(
+      "model/list",
+      cursor ? { cursor } : {},
+    );
+    models.push(...parseCodexModelListResponse(response));
+    cursor = response.nextCursor;
   } while (cursor);
 
   return models;
 });
 
-type CodexInitializeParams = CodexSchema.V1InitializeParams & {
-  readonly codexHome: string;
-};
-
-function resolveCodexHome(homePath?: string): string {
-  return nodePath.resolve(homePath ? expandHomePath(homePath) : nodePath.join(homedir(), ".codex"));
-}
-
-function codexPlatformFamily(): string {
-  return platform === "win32" ? "windows" : "unix";
-}
-
-function codexPlatformOs(): string {
-  switch (platform) {
-    case "win32":
-      return "windows";
-    case "darwin":
-      return "macos";
-    default:
-      return platform;
-  }
-}
-
-export function buildCodexInitializeParams(homePath?: string): CodexInitializeParams {
+export function buildCodexInitializeParams(): CodexSchema.V1InitializeParams {
   return {
-    codexHome: resolveCodexHome(homePath),
     clientInfo: {
       name: "t3code_desktop",
       title: "T3 Code Desktop",
@@ -343,104 +235,82 @@ export function buildCodexInitializeParams(homePath?: string): CodexInitializePa
   };
 }
 
-export function initializeCodexAppServer(
-  client: CodexClient.CodexAppServerClientShape,
-  homePath?: string,
-) {
-  const initializeParams = buildCodexInitializeParams(homePath);
-  return client.raw.request("initialize", initializeParams).pipe(
-    Effect.flatMap((response) =>
-      Schema.decodeUnknownEffect(CodexSchema.V1InitializeResponse)({
-        ...(typeof response === "object" && response !== null ? response : {}),
-        codexHome:
-          typeof response === "object" &&
-          response !== null &&
-          "codexHome" in response &&
-          typeof response.codexHome === "string"
-            ? response.codexHome
-            : initializeParams.codexHome,
-        platformFamily:
-          typeof response === "object" &&
-          response !== null &&
-          "platformFamily" in response &&
-          typeof response.platformFamily === "string"
-            ? response.platformFamily
-            : codexPlatformFamily(),
-        platformOs:
-          typeof response === "object" &&
-          response !== null &&
-          "platformOs" in response &&
-          typeof response.platformOs === "string"
-            ? response.platformOs
-            : codexPlatformOs(),
-      }),
-    ),
-    Effect.mapError((cause) =>
-      cause instanceof Schema.SchemaError
-        ? new CodexErrors.CodexAppServerProtocolParseError({
-            detail: `Invalid initialize response payload: ${formatSchemaIssue(cause.issue)}`,
-            cause,
-          })
-        : cause,
-    ),
-  );
-}
-
+// Wrapped with `scopedSafeTeardown("codex-probe")` rather than the usual
+// `Effect.scoped` so that a defect from the `Layer.build` finalizer (e.g.
+// `ChildProcess.kill` throwing because the `codex app-server` child exited
+// early) cannot override a successful probe body. Without this guard the
+// defect bubbles past `Effect.result` in `checkCodexProviderStatus`, dies
+// `refreshOneSource`, and `providersRef` never receives the snapshot.
 const probeCodexAppServerProvider = Effect.fn("probeCodexAppServerProvider")(function* (input: {
   readonly binaryPath: string;
   readonly homePath?: string;
   readonly cwd: string;
   readonly customModels?: ReadonlyArray<string>;
+  readonly environment?: NodeJS.ProcessEnv;
 }) {
-  const scope = yield* Scope.make();
-  return yield* Effect.gen(function* () {
-    const clientContext = yield* Layer.build(
-      CodexClient.layerCommand({
-        command: input.binaryPath,
-        args: ["app-server"],
-        cwd: input.cwd,
-        ...(input.homePath ? { env: { CODEX_HOME: expandHomePath(input.homePath) } } : {}),
-      }),
-    ).pipe(Effect.provideService(Scope.Scope, scope));
-    const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
-      Effect.provide(clientContext),
-    );
+  // `~` is not shell-expanded when env vars are set via `child_process.spawn`,
+  // so `CODEX_HOME=~/.codex_work` would reach codex verbatim and trip
+  // "CODEX_HOME points to '~/.codex_work', but that path does not exist".
+  // Expand here for parity with `CodexTextGeneration`/`CodexSessionRuntime`.
+  const resolvedHomePath = input.homePath ? expandHomePath(input.homePath) : undefined;
+  const clientContext = yield* Layer.build(
+    CodexClient.layerCommand({
+      command: input.binaryPath,
+      args: ["app-server"],
+      cwd: input.cwd,
+      env: {
+        ...(input.environment ?? process.env),
+        ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
+      },
+    }),
+  );
+  const client = yield* Effect.service(CodexClient.CodexAppServerClient).pipe(
+    Effect.provide(clientContext),
+  );
 
-    const initialize = yield* initializeCodexAppServer(client, input.homePath);
-    yield* client.notify("initialized", undefined);
+  const initialize = yield* client.request("initialize", {
+    clientInfo: {
+      name: "t3code_desktop",
+      title: "T3 Code Desktop",
+      version: "0.1.0",
+    },
+    capabilities: {
+      experimentalApi: true,
+    },
+  });
+  yield* client.notify("initialized", undefined);
 
-    // Extract the version string after the first '/' in userAgent, up to the next space or the end
-    const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
-    const version = versionMatch ? versionMatch[1] : undefined;
+  // Extract the version string after the first '/' in userAgent, up to the next space or the end
+  const versionMatch = initialize.userAgent.match(/\/([^\s]+)/);
+  const version = versionMatch ? versionMatch[1] : undefined;
 
-    const accountResponse = yield* client.request("account/read", {});
-    if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
-      return {
-        account: accountResponse,
-        version,
-        models: appendCustomCodexModels([], input.customModels ?? []),
-        skills: [],
-      } satisfies CodexAppServerProviderSnapshot;
-    }
-
-    const [skillsResponse, models] = yield* Effect.all(
-      [
-        client.request("skills/list", {
-          cwds: [input.cwd],
-        }),
-        requestAllCodexModels(client),
-      ],
-      { concurrency: "unbounded" },
-    );
-
+  const accountResponse = yield* client.request("account/read", {});
+  if (!accountResponse.account && accountResponse.requiresOpenaiAuth) {
     return {
       account: accountResponse,
       version,
-      models: appendCustomCodexModels(models, input.customModels ?? []),
-      skills: parseCodexSkillsListResponse(skillsResponse, input.cwd),
+      models: appendCustomCodexModels([], input.customModels ?? []),
+      skills: [],
     } satisfies CodexAppServerProviderSnapshot;
-  }).pipe(Effect.ensuring(Scope.close(scope, Exit.void).pipe(Effect.ignore)));
-});
+  }
+
+  const [skillsResponse, models] = yield* Effect.all(
+    [
+      client.request("skills/list", {
+        cwds: [input.cwd],
+      }),
+      requestAllCodexModels(client),
+    ],
+    { concurrency: "unbounded" },
+  );
+
+  return {
+    account: accountResponse,
+    version,
+    models: appendCustomCodexModels(models, input.customModels ?? []),
+    skills: parseCodexSkillsListResponse(skillsResponse, input.cwd),
+  } satisfies CodexAppServerProviderSnapshot;
+}, scopedSafeTeardown("codex-probe"));
 
 const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvider["models"] =>
   codexSettings.customModels
@@ -453,13 +323,12 @@ const emptyCodexModelsFromSettings = (codexSettings: CodexSettings): ServerProvi
       capabilities: null,
     }));
 
-const makePendingCodexProvider = (codexSettings: CodexSettings): ServerProvider => {
+const makePendingCodexProvider = (codexSettings: CodexSettings): ServerProviderDraft => {
   const checkedAt = new Date().toISOString();
   const models = emptyCodexModelsFromSettings(codexSettings);
 
   if (!codexSettings.enabled) {
     return buildServerProvider({
-      provider: PROVIDER,
       presentation: CODEX_PRESENTATION,
       enabled: false,
       checkedAt,
@@ -476,7 +345,6 @@ const makePendingCodexProvider = (codexSettings: CodexSettings): ServerProvider 
   }
 
   return buildServerProvider({
-    provider: PROVIDER,
     presentation: CODEX_PRESENTATION,
     enabled: true,
     checkedAt,
@@ -498,10 +366,12 @@ function accountProbeStatus(account: CodexAppServerProviderSnapshot["account"]):
   readonly message?: string;
 } {
   const authLabel = codexAccountAuthLabel(account.account);
+  const authEmail = codexAccountEmail(account.account);
   const auth = {
     status: account.account ? ("authenticated" as const) : ("unknown" as const),
     ...(account.account?.type ? { type: account.account?.type } : {}),
     ...(authLabel ? { label: authLabel } : {}),
+    ...(authEmail ? { email: authEmail } : {}),
   } satisfies ServerProvider["auth"];
 
   if (account.account) {
@@ -520,31 +390,29 @@ function accountProbeStatus(account: CodexAppServerProviderSnapshot["account"]):
 }
 
 export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(function* (
+  codexSettings: CodexSettings,
   probe: (input: {
     readonly binaryPath: string;
     readonly homePath?: string;
     readonly cwd: string;
     readonly customModels: ReadonlyArray<string>;
+    readonly environment?: NodeJS.ProcessEnv;
   }) => Effect.Effect<
     CodexAppServerProviderSnapshot,
     CodexErrors.CodexAppServerError,
     ChildProcessSpawner.ChildProcessSpawner
   > = probeCodexAppServerProvider,
+  environment: NodeJS.ProcessEnv = process.env,
 ): Effect.fn.Return<
-  ServerProvider,
+  ServerProviderDraft,
   ServerSettingsError,
-  ServerSettingsService | ChildProcessSpawner.ChildProcessSpawner
+  ChildProcessSpawner.ChildProcessSpawner
 > {
-  const codexSettings = yield* Effect.service(ServerSettingsService).pipe(
-    Effect.flatMap((service) => service.getSettings),
-    Effect.map((settings) => settings.providers.codex),
-  );
   const checkedAt = DateTime.formatIso(yield* DateTime.now);
   const emptyModels = emptyCodexModelsFromSettings(codexSettings);
 
   if (!codexSettings.enabled) {
     return buildServerProvider({
-      provider: PROVIDER,
       presentation: CODEX_PRESENTATION,
       enabled: false,
       checkedAt,
@@ -565,13 +433,13 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
     homePath: codexSettings.homePath,
     cwd: process.cwd(),
     customModels: codexSettings.customModels,
+    environment,
   }).pipe(Effect.timeoutOption(Duration.millis(PROVIDER_PROBE_TIMEOUT_MS)), Effect.result);
 
   if (Result.isFailure(probeResult)) {
     const error = probeResult.failure;
     const installed = !Schema.is(CodexErrors.CodexAppServerSpawnError)(error);
     return buildServerProvider({
-      provider: PROVIDER,
       presentation: CODEX_PRESENTATION,
       enabled: codexSettings.enabled,
       checkedAt,
@@ -591,7 +459,6 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
 
   if (Option.isNone(probeResult.success)) {
     return buildServerProvider({
-      provider: PROVIDER,
       presentation: CODEX_PRESENTATION,
       enabled: codexSettings.enabled,
       checkedAt,
@@ -611,7 +478,6 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   const accountStatus = accountProbeStatus(snapshot.account);
 
   return buildServerProvider({
-    provider: PROVIDER,
     presentation: CODEX_PRESENTATION,
     enabled: codexSettings.enabled,
     checkedAt,
@@ -627,28 +493,11 @@ export const checkCodexProviderStatus = Effect.fn("checkCodexProviderStatus")(fu
   });
 });
 
-export const CodexProviderLive = Layer.effect(
-  CodexProvider,
-  Effect.gen(function* () {
-    const serverSettings = yield* ServerSettingsService;
-    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
-    const checkProvider = checkCodexProviderStatus().pipe(
-      Effect.provideService(ServerSettingsService, serverSettings),
-      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-    );
-
-    return yield* makeManagedServerProvider<CodexSettings>({
-      getSettings: serverSettings.getSettings.pipe(
-        Effect.map((settings) => settings.providers.codex),
-        Effect.orDie,
-      ),
-      streamSettings: serverSettings.streamChanges.pipe(
-        Stream.map((settings) => settings.providers.codex),
-      ),
-      haveSettingsChanged: (previous, next) => !Equal.equals(previous, next),
-      initialSnapshot: makePendingCodexProvider,
-      checkProvider,
-      refreshInterval: Duration.minutes(5),
-    });
-  }),
-);
+// NOTE: the singleton `CodexProviderLive` Layer has been removed as part of
+// the per-instance-driver refactor. `CodexDriver.create()` builds a managed
+// snapshot per instance (each with its own `CodexSettings`) and hands the
+// resulting `ServerProviderShape` back as `ProviderInstance.snapshot`.
+//
+// The `makePendingCodexProvider` and `checkCodexProviderStatus` helpers are
+// re-exported for use by `CodexDriver`.
+export { makePendingCodexProvider };

@@ -1,10 +1,10 @@
-import { randomUUID } from "node:crypto";
-
 import {
   ApprovalRequestId,
-  DEFAULT_MODEL_BY_PROVIDER,
+  DEFAULT_MODEL,
   EventId,
+  ProviderDriverKind,
   ProviderItemId,
+  type ProviderInstanceId,
   type ProviderApprovalDecision,
   type ProviderEvent,
   type ProviderInteractionMode,
@@ -14,11 +14,10 @@ import {
   type ProviderUserInputAnswers,
   RuntimeMode,
   ThreadId,
-  type ThreadWorkspaceRoot,
   TurnId,
 } from "@t3tools/contracts";
 import { normalizeModelSlug } from "@t3tools/shared/model";
-import { Deferred, Effect, Exit, Layer, Queue, Ref, Scope, Schema, Stream } from "effect";
+import { Deferred, Effect, Exit, Layer, Queue, Ref, Scope, Random, Schema, Stream } from "effect";
 import * as SchemaIssue from "effect/SchemaIssue";
 import { ChildProcess, ChildProcessSpawner } from "effect/unstable/process";
 import * as CodexClient from "effect-codex-app-server/client";
@@ -26,15 +25,14 @@ import * as CodexErrors from "effect-codex-app-server/errors";
 import * as CodexRpc from "effect-codex-app-server/rpc";
 import * as EffectCodexSchema from "effect-codex-app-server/schema";
 
-import { initializeCodexAppServer } from "./CodexProvider.ts";
+import { buildCodexInitializeParams } from "./CodexProvider.ts";
+import { expandHomePath } from "../../pathExpansion.ts";
 import {
   CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
   CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS,
 } from "../CodexDeveloperInstructions.ts";
-import { expandHomePath } from "../../pathExpansion.ts";
-import { formatWorkspaceRootsInstructions } from "../workspaceRoots.ts";
 
-const PROVIDER = "codex" as const;
+const PROVIDER = ProviderDriverKind.make("codex");
 
 const ANSI_ESCAPE_CHAR = String.fromCharCode(27);
 const ANSI_ESCAPE_REGEX = new RegExp(`${ANSI_ESCAPE_CHAR}\\[[0-9;]*m`, "g");
@@ -70,7 +68,6 @@ const CodexTurnStartParamsWithCollaborationMode = EffectCodexSchema.V2TurnStartP
 export type CodexTurnStartParamsWithCollaborationMode =
   typeof CodexTurnStartParamsWithCollaborationMode.Type;
 const formatSchemaIssue = SchemaIssue.makeFormatterDefault();
-const DEFAULT_APPROVALS_REVIEWER = "user" as const;
 
 export type CodexResumeCursor = typeof CodexResumeCursorSchema.Type;
 type CodexThreadItem =
@@ -79,10 +76,11 @@ type CodexThreadItem =
 
 export interface CodexSessionRuntimeOptions {
   readonly threadId: ThreadId;
+  readonly providerInstanceId?: ProviderInstanceId;
   readonly binaryPath: string;
   readonly homePath?: string;
+  readonly environment?: NodeJS.ProcessEnv;
   readonly cwd: string;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly runtimeMode: RuntimeMode;
   readonly model?: string;
   readonly serviceTier?: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
@@ -91,12 +89,14 @@ export interface CodexSessionRuntimeOptions {
 
 export interface CodexSessionRuntimeSendTurnInput {
   readonly input?: string;
-  readonly attachments?: ReadonlyArray<{ readonly type: "image"; readonly url: string }>;
+  readonly attachments?: ReadonlyArray<{
+    readonly type: "image";
+    readonly url: string;
+  }>;
   readonly model?: string;
   readonly serviceTier?: EffectCodexSchema.V2TurnStartParams__ServiceTier | undefined;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort | undefined;
   readonly interactionMode?: ProviderInteractionMode;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }
 
 export interface CodexThreadTurnSnapshot {
@@ -266,19 +266,15 @@ function runtimeModeToThreadConfig(input: RuntimeMode): {
 
 function buildThreadStartParams(input: {
   readonly cwd: string;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly runtimeMode: RuntimeMode;
   readonly model: string | undefined;
   readonly serviceTier: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
 }): EffectCodexSchema.V2ThreadStartParams {
   const config = runtimeModeToThreadConfig(input.runtimeMode);
-  const developerInstructions = formatWorkspaceRootsInstructions(input.workspaceRoots);
   return {
     cwd: input.cwd,
     approvalPolicy: config.approvalPolicy,
-    approvalsReviewer: DEFAULT_APPROVALS_REVIEWER,
     sandbox: config.sandbox,
-    ...(developerInstructions ? { developerInstructions } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
   };
@@ -308,26 +304,20 @@ function buildCodexCollaborationMode(input: {
   readonly interactionMode?: ProviderInteractionMode;
   readonly model?: string;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }): EffectCodexSchema.V2TurnStartParams__CollaborationMode | undefined {
-  if (input.interactionMode === undefined && (input.workspaceRoots?.length ?? 0) === 0) {
+  if (input.interactionMode === undefined) {
     return undefined;
   }
-  const interactionMode = input.interactionMode ?? "default";
-  const rootInstructions = formatWorkspaceRootsInstructions(input.workspaceRoots);
-  const modeInstructions =
-    interactionMode === "plan"
-      ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
-      : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS;
-  const model = normalizeCodexModelSlug(input.model) ?? DEFAULT_MODEL_BY_PROVIDER.codex;
+  const model = normalizeCodexModelSlug(input.model) ?? DEFAULT_MODEL;
   return {
-    mode: interactionMode,
+    mode: input.interactionMode,
     settings: {
       model,
       reasoning_effort: input.effort ?? "medium",
-      developer_instructions: rootInstructions
-        ? `${modeInstructions}\n\n${rootInstructions}`
-        : modeInstructions,
+      developer_instructions:
+        input.interactionMode === "plan"
+          ? CODEX_PLAN_MODE_DEVELOPER_INSTRUCTIONS
+          : CODEX_DEFAULT_MODE_DEVELOPER_INSTRUCTIONS,
     },
   };
 }
@@ -336,12 +326,14 @@ export function buildTurnStartParams(input: {
   readonly threadId: string;
   readonly runtimeMode: RuntimeMode;
   readonly prompt?: string;
-  readonly attachments?: ReadonlyArray<{ readonly type: "image"; readonly url: string }>;
+  readonly attachments?: ReadonlyArray<{
+    readonly type: "image";
+    readonly url: string;
+  }>;
   readonly model?: string;
   readonly serviceTier?: EffectCodexSchema.V2TurnStartParams__ServiceTier;
   readonly effort?: EffectCodexSchema.V2TurnStartParams__ReasoningEffort;
   readonly interactionMode?: ProviderInteractionMode;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
 }): Effect.Effect<
   CodexTurnStartParamsWithCollaborationMode,
   CodexErrors.CodexAppServerProtocolParseError
@@ -362,14 +354,12 @@ export function buildTurnStartParams(input: {
     ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
     ...(input.model ? { model: input.model } : {}),
     ...(input.effort ? { effort: input.effort } : {}),
-    ...(input.workspaceRoots ? { workspaceRoots: input.workspaceRoots } : {}),
   });
 
   return Schema.decodeUnknownEffect(CodexTurnStartParamsWithCollaborationMode)({
     threadId: input.threadId,
     input: turnInput,
     approvalPolicy: config.approvalPolicy,
-    approvalsReviewer: DEFAULT_APPROVALS_REVIEWER,
     sandboxPolicy: runtimeModeToTurnSandboxPolicy(input.runtimeMode),
     ...(input.model ? { model: input.model } : {}),
     ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
@@ -415,163 +405,10 @@ type CodexThreadOpenResponse =
 type CodexThreadOpenMethod = "thread/start" | "thread/resume";
 
 interface CodexThreadOpenClient {
-  readonly raw: {
-    readonly request: <M extends CodexThreadOpenMethod>(
-      method: M,
-      payload: CodexRpc.ClientRequestParamsByMethod[M],
-    ) => Effect.Effect<unknown, CodexErrors.CodexAppServerError>;
-  };
-}
-
-function addCodexThreadOpenCompatibilityDefaults(response: unknown): unknown {
-  if (typeof response !== "object" || response === null) {
-    return response;
-  }
-  const record = response as {
-    readonly cwd?: unknown;
-    readonly modelProvider?: unknown;
-    readonly sandbox?: unknown;
-    readonly thread?: unknown;
-  };
-  return {
-    approvalsReviewer: DEFAULT_APPROVALS_REVIEWER,
-    ...response,
-    sandbox: normalizeCodexThreadOpenSandbox(record.sandbox),
-    thread: normalizeCodexThreadOpenThread(record.thread, {
-      cwd: record.cwd,
-      modelProvider: record.modelProvider,
-    }),
-  };
-}
-
-function isRecord(value: unknown): value is Record<string, unknown> {
-  return typeof value === "object" && value !== null;
-}
-
-function normalizeCodexThreadOpenThread(
-  thread: unknown,
-  fallback: { readonly cwd?: unknown; readonly modelProvider?: unknown },
-): unknown {
-  if (!isRecord(thread)) {
-    return thread;
-  }
-
-  const createdAt = normalizeCodexThreadTimestamp(thread.createdAt);
-  return {
-    cliVersion: "unknown",
-    cwd: typeof fallback.cwd === "string" ? fallback.cwd : "",
-    ephemeral: false,
-    modelProvider: typeof fallback.modelProvider === "string" ? fallback.modelProvider : "openai",
-    preview: "",
-    ...thread,
-    createdAt,
-    source: normalizeCodexThreadSource(thread.source),
-    status: normalizeCodexThreadStatus(thread.status),
-    updatedAt: normalizeCodexThreadTimestamp(thread.updatedAt, createdAt),
-  };
-}
-
-function normalizeCodexThreadTimestamp(value: unknown, fallback = 0): number {
-  if (typeof value === "number" && Number.isFinite(value)) {
-    return Math.trunc(value);
-  }
-  if (typeof value === "string") {
-    const parsed = Date.parse(value);
-    if (Number.isFinite(parsed)) {
-      return Math.trunc(parsed / 1000);
-    }
-  }
-  return fallback;
-}
-
-function normalizeCodexThreadSource(source: unknown): unknown {
-  if (typeof source === "string") {
-    return source;
-  }
-  if (isRecord(source) && typeof source.session === "string") {
-    return source.session;
-  }
-  return "unknown";
-}
-
-function normalizeCodexThreadStatus(status: unknown): unknown {
-  if (!isRecord(status)) {
-    return status;
-  }
-  if (typeof status.type === "string") {
-    return status;
-  }
-
-  switch (status.state) {
-    case "idle":
-      return { type: "idle" };
-    case "notLoaded":
-      return { type: "notLoaded" };
-    case "systemError":
-      return { type: "systemError" };
-    case "active":
-    case "running":
-      return {
-        type: "active",
-        activeFlags: Array.isArray(status.activeFlags) ? status.activeFlags : [],
-      };
-    default:
-      return status;
-  }
-}
-
-function normalizeCodexThreadOpenSandbox(sandbox: unknown): unknown {
-  if (typeof sandbox === "string") {
-    return normalizeCodexThreadOpenSandboxType(sandbox);
-  }
-  if (typeof sandbox !== "object" || sandbox === null || !("type" in sandbox)) {
-    return sandbox;
-  }
-
-  return {
-    ...sandbox,
-    type: normalizeCodexThreadOpenSandboxType(sandbox.type),
-  };
-}
-
-function normalizeCodexThreadOpenSandboxType(type: unknown): unknown {
-  switch (type) {
-    case "danger-full-access":
-      return "dangerFullAccess";
-    case "read-only":
-      return "readOnly";
-    case "workspace-write":
-      return "workspaceWrite";
-    case "external-sandbox":
-      return "externalSandbox";
-    default:
-      return type;
-  }
-}
-
-function decodeCodexThreadOpenResponse<M extends CodexThreadOpenMethod>(
-  method: M,
-  response: unknown,
-): Effect.Effect<CodexRpc.ClientRequestResponsesByMethod[M], CodexErrors.CodexAppServerError> {
-  const schema =
-    method === "thread/start"
-      ? EffectCodexSchema.V2ThreadStartResponse
-      : EffectCodexSchema.V2ThreadResumeResponse;
-
-  return Schema.decodeUnknownEffect(schema)(addCodexThreadOpenCompatibilityDefaults(response)).pipe(
-    Effect.map((decoded) => decoded as CodexRpc.ClientRequestResponsesByMethod[M]),
-    Effect.mapError((error) => toProtocolParseError(`Invalid ${method} payload`, error)),
-  );
-}
-
-function requestCodexThreadOpen<M extends CodexThreadOpenMethod>(
-  client: CodexThreadOpenClient,
-  method: M,
-  payload: CodexRpc.ClientRequestParamsByMethod[M],
-): Effect.Effect<CodexRpc.ClientRequestResponsesByMethod[M], CodexErrors.CodexAppServerError> {
-  return client.raw
-    .request(method, payload)
-    .pipe(Effect.flatMap((response) => decodeCodexThreadOpenResponse(method, response)));
+  readonly request: <M extends CodexThreadOpenMethod>(
+    method: M,
+    payload: CodexRpc.ClientRequestParamsByMethod[M],
+  ) => Effect.Effect<CodexRpc.ClientRequestResponsesByMethod[M], CodexErrors.CodexAppServerError>;
 }
 
 export const openCodexThread = (input: {
@@ -579,7 +416,6 @@ export const openCodexThread = (input: {
   readonly threadId: ThreadId;
   readonly runtimeMode: RuntimeMode;
   readonly cwd: string;
-  readonly workspaceRoots?: ReadonlyArray<ThreadWorkspaceRoot>;
   readonly requestedModel: string | undefined;
   readonly serviceTier: EffectCodexSchema.V2ThreadStartParams__ServiceTier | undefined;
   readonly resumeThreadId: string | undefined;
@@ -590,27 +426,28 @@ export const openCodexThread = (input: {
     runtimeMode: input.runtimeMode,
     model: input.requestedModel,
     serviceTier: input.serviceTier,
-    ...(input.workspaceRoots !== undefined ? { workspaceRoots: input.workspaceRoots } : {}),
   });
 
   if (resumeThreadId === undefined) {
-    return requestCodexThreadOpen(input.client, "thread/start", startParams);
+    return input.client.request("thread/start", startParams);
   }
 
-  return requestCodexThreadOpen(input.client, "thread/resume", {
-    threadId: resumeThreadId,
-    ...startParams,
-  }).pipe(
-    Effect.catchIf(isRecoverableThreadResumeError, (error) =>
-      Effect.logWarning("codex app-server thread resume fell back to fresh start", {
-        threadId: input.threadId,
-        requestedRuntimeMode: input.runtimeMode,
-        resumeThreadId,
-        recoverable: true,
-        cause: error.message,
-      }).pipe(Effect.andThen(requestCodexThreadOpen(input.client, "thread/start", startParams))),
-    ),
-  );
+  return input.client
+    .request("thread/resume", {
+      threadId: resumeThreadId,
+      ...startParams,
+    })
+    .pipe(
+      Effect.catchIf(isRecoverableThreadResumeError, (error) =>
+        Effect.logWarning("codex app-server thread resume fell back to fresh start", {
+          threadId: input.threadId,
+          requestedRuntimeMode: input.runtimeMode,
+          resumeThreadId,
+          recoverable: true,
+          cause: error.message,
+        }).pipe(Effect.andThen(input.client.request("thread/start", startParams))),
+      ),
+    );
 };
 
 function readNotificationThreadId(notification: CodexServerNotification): string | undefined {
@@ -851,13 +688,19 @@ export const makeCodexSessionRuntime = (
     const collabReceiverTurnsRef = yield* Ref.make(new Map<string, TurnId>());
     const closedRef = yield* Ref.make(false);
 
+    // `~` is not shell-expanded when env vars are set via
+    // `child_process.spawn`; `expandHomePath` lets a configured
+    // `CODEX_HOME=~/.codex_work` reach codex as an absolute path.
+    const resolvedHomePath = options.homePath ? expandHomePath(options.homePath) : undefined;
+    const env = {
+      ...(options.environment ?? process.env),
+      ...(resolvedHomePath ? { CODEX_HOME: resolvedHomePath } : {}),
+    };
     const child = yield* spawner
       .spawn(
         ChildProcess.make(options.binaryPath, ["app-server"], {
           cwd: options.cwd,
-          ...(options.homePath
-            ? { env: { ...process.env, CODEX_HOME: expandHomePath(options.homePath) } }
-            : {}),
+          env,
           shell: process.platform === "win32",
         }),
       )
@@ -883,6 +726,7 @@ export const makeCodexSessionRuntime = (
 
     const initialSession = {
       provider: PROVIDER,
+      ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
       status: "connecting",
       runtimeMode: options.runtimeMode,
       cwd: options.cwd,
@@ -896,13 +740,15 @@ export const makeCodexSessionRuntime = (
     const offerEvent = (event: ProviderEvent) => Queue.offer(events, event).pipe(Effect.asVoid);
 
     const emitEvent = (event: Omit<ProviderEvent, "id" | "provider" | "createdAt">) =>
-      offerEvent({
-        id: EventId.make(randomUUID()),
-        provider: PROVIDER,
-        createdAt: new Date().toISOString(),
-        ...event,
-      });
-
+      Effect.flatMap(Random.nextUUIDv4, (id) =>
+        offerEvent({
+          id: EventId.make(id),
+          provider: PROVIDER,
+          ...(options.providerInstanceId ? { providerInstanceId: options.providerInstanceId } : {}),
+          createdAt: new Date().toISOString(),
+          ...event,
+        }),
+      );
     const emitSessionEvent = (method: string, message: string) =>
       emitEvent({
         kind: "session",
@@ -1062,7 +908,7 @@ export const makeCodexSessionRuntime = (
 
     yield* client.handleServerRequest("item/commandExecution/requestApproval", (payload) =>
       Effect.gen(function* () {
-        const requestId = ApprovalRequestId.make(randomUUID());
+        const requestId = ApprovalRequestId.make(yield* Random.nextUUIDv4);
         const turnId = TurnId.make(payload.turnId);
         const itemId = ProviderItemId.make(payload.itemId);
         const decision = yield* Deferred.make<ProviderApprovalDecision>();
@@ -1118,7 +964,7 @@ export const makeCodexSessionRuntime = (
 
     yield* client.handleServerRequest("item/fileChange/requestApproval", (payload) =>
       Effect.gen(function* () {
-        const requestId = ApprovalRequestId.make(randomUUID());
+        const requestId = ApprovalRequestId.make(yield* Random.nextUUIDv4);
         const turnId = TurnId.make(payload.turnId);
         const itemId = ProviderItemId.make(payload.itemId);
         const decision = yield* Deferred.make<ProviderApprovalDecision>();
@@ -1174,7 +1020,7 @@ export const makeCodexSessionRuntime = (
 
     yield* client.handleServerRequest("item/tool/requestUserInput", (payload) =>
       Effect.gen(function* () {
-        const requestId = ApprovalRequestId.make(randomUUID());
+        const requestId = ApprovalRequestId.make(yield* Random.nextUUIDv4);
         const turnId = TurnId.make(payload.turnId);
         const itemId = ProviderItemId.make(payload.itemId);
         const answers = yield* Deferred.make<ProviderUserInputAnswers>();
@@ -1308,7 +1154,7 @@ export const makeCodexSessionRuntime = (
 
     const start = Effect.fn("CodexSessionRuntime.start")(function* () {
       yield* emitSessionEvent("session/connecting", "Starting Codex App Server session.");
-      yield* initializeCodexAppServer(client, options.homePath);
+      yield* client.request("initialize", buildCodexInitializeParams());
       yield* client.notify("initialized", undefined);
 
       const requestedModel = normalizeCodexModelSlug(options.model);
@@ -1321,7 +1167,6 @@ export const makeCodexSessionRuntime = (
         requestedModel,
         serviceTier: options.serviceTier,
         resumeThreadId: readResumeCursorThreadId(options.resumeCursor),
-        ...(options.workspaceRoots !== undefined ? { workspaceRoots: options.workspaceRoots } : {}),
       });
 
       const providerThreadId = opened.thread.id;
@@ -1383,9 +1228,6 @@ export const makeCodexSessionRuntime = (
             ...(input.serviceTier ? { serviceTier: input.serviceTier } : {}),
             ...(input.effort ? { effort: input.effort } : {}),
             ...(input.interactionMode ? { interactionMode: input.interactionMode } : {}),
-            ...((input.workspaceRoots ?? options.workspaceRoots)
-              ? { workspaceRoots: input.workspaceRoots ?? options.workspaceRoots }
-              : {}),
           });
           const rawResponse = yield* client.raw.request("turn/start", params);
           const response = yield* Schema.decodeUnknownEffect(EffectCodexSchema.V2TurnStartResponse)(

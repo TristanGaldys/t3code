@@ -5,20 +5,27 @@ import { fileURLToPath } from "node:url";
 
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { Deferred, Effect, Fiber, Layer, Stream } from "effect";
+import { Context, Deferred, Effect, Fiber, Layer, Schema, Stream } from "effect";
 import { createModelSelection } from "@t3tools/shared/model";
 
 import {
   ApprovalRequestId,
+  CursorSettings,
+  ProviderDriverKind,
   type ProviderRuntimeEvent,
   ThreadId,
-  WorkspaceRootId,
+  ProviderInstanceId,
 } from "@t3tools/contracts";
 
 import { ServerConfig } from "../../config.ts";
 import { ServerSettingsService } from "../../serverSettings.ts";
-import { CursorAdapter } from "../Services/CursorAdapter.ts";
-import { makeCursorAdapterLive } from "./CursorAdapter.ts";
+import type { CursorAdapterShape } from "../Services/CursorAdapter.ts";
+import { makeCursorAdapter } from "./CursorAdapter.ts";
+
+// Test-local service tag so the rest of the file can keep using `yield* CursorAdapter`.
+class CursorAdapter extends Context.Service<CursorAdapter, CursorAdapterShape>()(
+  "test/CursorAdapter",
+) {}
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const mockAgentPath = path.join(__dirname, "../../../scripts/acp-mock-agent.ts");
@@ -96,8 +103,31 @@ async function waitForFileContent(filePath: string, attempts = 40) {
   throw new Error(`Timed out waiting for file content at ${filePath}`);
 }
 
+// Tests mutate `ServerSettingsService` mid-flight (e.g. setting
+// `providers.cursor.binaryPath` to a mock ACP wrapper). The adapter
+// captures `cursorSettings` once at construction, so without a resolver
+// the mutation is invisible — sessions would spawn the constructor's
+// (empty) binary path. Wiring `resolveSettings` through
+// `ServerSettingsService.getSettings` makes each session read the latest
+// snapshot, matching the old "always read live" behavior that these
+// tests assumed.
+const makeResolveCursorSettings = Effect.gen(function* () {
+  const serverSettings = yield* ServerSettingsService;
+  return serverSettings.getSettings.pipe(
+    Effect.map((snapshot) => snapshot.providers.cursor),
+    Effect.orDie,
+  );
+});
+
 const cursorAdapterTestLayer = it.layer(
-  makeCursorAdapterLive().pipe(
+  Layer.effect(
+    CursorAdapter,
+    Effect.gen(function* () {
+      const cursorConfig = Schema.decodeSync(CursorSettings)({});
+      const resolveSettings = yield* makeResolveCursorSettings;
+      return yield* makeCursorAdapter(cursorConfig, { resolveSettings });
+    }),
+  ).pipe(
     Layer.provideMerge(ServerSettingsService.layerTest()),
     Layer.provideMerge(
       ServerConfig.layerTest(process.cwd(), {
@@ -125,10 +155,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       const session = yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       assert.equal(session.provider, "cursor");
@@ -210,81 +240,16 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       yield* adapter.stopSession(threadId);
 
       const exitLog = yield* Effect.promise(() => waitForFileContent(exitLogPath));
       assert.include(exitLog, "SIGTERM");
-    }),
-  );
-
-  it.effect("prefixes workspace root instructions on ACP prompts", () =>
-    Effect.gen(function* () {
-      const adapter = yield* CursorAdapter;
-      const settings = yield* ServerSettingsService;
-      const threadId = ThreadId.make("cursor-workspace-roots-thread");
-      const tempDir = yield* Effect.promise(() =>
-        mkdtemp(path.join(os.tmpdir(), "cursor-root-log-")),
-      );
-      const requestLogPath = path.join(tempDir, "requests.jsonl");
-      const argvLogPath = path.join(tempDir, "argv.log");
-      const workspaceRoots = [
-        {
-          id: WorkspaceRootId.make("primary"),
-          label: "project",
-          path: "/tmp/project",
-          access: "editable",
-          createdAt: "2026-04-24T00:00:00.000Z",
-        },
-        {
-          id: WorkspaceRootId.make("docs"),
-          label: "docs",
-          path: "/tmp/docs",
-          access: "reference",
-          createdAt: "2026-04-24T00:00:00.000Z",
-        },
-      ] as const;
-
-      const wrapperPath = yield* Effect.promise(() =>
-        makeProbeWrapper(requestLogPath, argvLogPath),
-      );
-      yield* settings.updateSettings({ providers: { cursor: { binaryPath: wrapperPath } } });
-
-      const session = yield* adapter.startSession({
-        threadId,
-        provider: "cursor",
-        cwd: process.cwd(),
-        runtimeMode: "full-access",
-        workspaceRoots,
-      });
-      yield* adapter.sendTurn({
-        threadId,
-        input: "Use the docs",
-        attachments: [],
-        workspaceRoots,
-      });
-
-      const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
-      const promptRequest = requests.find((entry) => entry["method"] === "session/prompt");
-      const payload = promptRequest?.["payload"] as
-        | { prompt?: Array<{ type?: string; text?: string }> }
-        | undefined;
-      const text = payload?.prompt?.find((part) => part.type === "text")?.text ?? "";
-
-      assert.deepStrictEqual(
-        session.workspaceRoots?.map((root) => root.path),
-        ["/tmp/project", "/tmp/docs"],
-      );
-      assert.match(text, /Workspace folders for this thread:/);
-      assert.match(text, /- docs: \/tmp\/docs \(attached, reference\)/);
-      assert.match(text, /Use the docs/);
-
-      yield* adapter.stopSession(threadId);
     }),
   );
 
@@ -314,17 +279,17 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           [
             adapter.startSession({
               threadId,
-              provider: "cursor",
+              provider: ProviderDriverKind.make("cursor"),
               cwd: process.cwd(),
               runtimeMode: "full-access",
-              modelSelection: { provider: "cursor", model: "default" },
+              modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
             }),
             adapter.startSession({
               threadId,
-              provider: "cursor",
+              provider: ProviderDriverKind.make("cursor"),
               cwd: process.cwd(),
               runtimeMode: "full-access",
-              modelSelection: { provider: "cursor", model: "default" },
+              modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
             }),
           ],
           { concurrency: "unbounded" },
@@ -346,7 +311,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
       const result = yield* adapter
         .startSession({
           threadId: ThreadId.make("bad-provider"),
-          provider: "codex",
+          provider: ProviderDriverKind.make("codex"),
           cwd: process.cwd(),
           runtimeMode: "full-access",
         })
@@ -372,10 +337,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "composer-2" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "composer-2" },
       });
 
       yield* adapter.sendTurn({
@@ -428,7 +393,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
           providers: { cursor: { binaryPath: wrapperPath } },
         });
 
-        const modelSelection = createModelSelection("cursor", "gpt-5.4", [
+        const modelSelection = createModelSelection(ProviderInstanceId.make("cursor"), "gpt-5.4", [
           { id: "reasoning", value: "xhigh" },
           { id: "contextWindow", value: "1m" },
           { id: "fastMode", value: true },
@@ -436,7 +401,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
         yield* adapter.startSession({
           threadId,
-          provider: "cursor",
+          provider: ProviderDriverKind.make("cursor"),
           cwd: process.cwd(),
           runtimeMode: "full-access",
           modelSelection,
@@ -530,10 +495,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         const program = Effect.gen(function* () {
           yield* adapter.startSession({
             threadId,
-            provider: "cursor",
+            provider: ProviderDriverKind.make("cursor"),
             cwd: process.cwd(),
             runtimeMode: "approval-required",
-            modelSelection: { provider: "cursor", model: "default" },
+            modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
           });
 
           const turn = yield* adapter.sendTurn({
@@ -630,7 +595,14 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         );
       }).pipe(
         Effect.provide(
-          makeCursorAdapterLive().pipe(
+          Layer.effect(
+            CursorAdapter,
+            Effect.gen(function* () {
+              const cursorConfig = Schema.decodeSync(CursorSettings)({});
+              const resolveSettings = yield* makeResolveCursorSettings;
+              return yield* makeCursorAdapter(cursorConfig, { resolveSettings });
+            }),
+          ).pipe(
             Layer.provideMerge(ServerSettingsService.layerTest()),
             Layer.provideMerge(
               ServerConfig.layerTest(process.cwd(), {
@@ -685,10 +657,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
         yield* adapter.startSession({
           threadId,
-          provider: "cursor",
+          provider: ProviderDriverKind.make("cursor"),
           cwd: process.cwd(),
           runtimeMode: "full-access",
-          modelSelection: { provider: "cursor", model: "default" },
+          modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
         });
 
         const turn = yield* adapter.sendTurn({
@@ -784,10 +756,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const turn = yield* adapter.sendTurn({
@@ -906,10 +878,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "approval-required",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const sendTurnFiber = yield* adapter
@@ -976,10 +948,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "approval-required",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const sendTurnFiber = yield* adapter
@@ -1019,10 +991,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const sendTurnFiber = yield* adapter
@@ -1062,10 +1034,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const sendTurnFiber = yield* adapter
@@ -1105,10 +1077,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "default" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "default" },
       });
 
       const firstEvents = Array.from(yield* Fiber.join(firstConsumer));
@@ -1143,10 +1115,10 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "composer-2" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "composer-2" },
       });
 
       yield* adapter.sendTurn({
@@ -1159,7 +1131,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         threadId,
         input: "second turn after switching model",
         attachments: [],
-        modelSelection: createModelSelection("cursor", "composer-2", [
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "composer-2", [
           { id: "fastMode", value: true },
         ]),
       });
@@ -1206,17 +1178,17 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.startSession({
         threadId,
-        provider: "cursor",
+        provider: ProviderDriverKind.make("cursor"),
         cwd: process.cwd(),
         runtimeMode: "full-access",
-        modelSelection: { provider: "cursor", model: "composer-2" },
+        modelSelection: { instanceId: ProviderInstanceId.make("cursor"), model: "composer-2" },
       });
 
       yield* adapter.sendTurn({
         threadId,
         input: "first turn with fast mode",
         attachments: [],
-        modelSelection: createModelSelection("cursor", "composer-2", [
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "composer-2", [
           { id: "fastMode", value: true },
         ]),
       });
@@ -1225,7 +1197,7 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
         threadId,
         input: "second turn without fast mode",
         attachments: [],
-        modelSelection: createModelSelection("cursor", "composer-2", [
+        modelSelection: createModelSelection(ProviderInstanceId.make("cursor"), "composer-2", [
           { id: "fastMode", value: false },
         ]),
       });
@@ -1243,5 +1215,92 @@ cursorAdapterTestLayer("CursorAdapterLive", (it) => {
 
       yield* adapter.stopSession(threadId);
     }),
+  );
+
+  it.effect(
+    "applies fast mode on the first turn when modelSelection uses a non-default instance id",
+    () => {
+      const customInstanceId = ProviderInstanceId.make("cursor_secondary");
+      // Custom-instance cases can't share the suite-level `CursorAdapter`
+      // layer because that one binds `instanceId: "cursor"`. We build a
+      // fresh layer graph — including a fresh `ServerSettingsService` — so
+      // mid-test `updateSettings` calls target the same service instance the
+      // adapter's `resolveSettings` reads from, and so the outer
+      // `yield* ServerSettingsService` sees the same snapshot as well.
+      const customAdapterLayer = Layer.effect(
+        CursorAdapter,
+        Effect.gen(function* () {
+          const cursorConfig = Schema.decodeSync(CursorSettings)({});
+          const resolveSettings = yield* makeResolveCursorSettings;
+          return yield* makeCursorAdapter(cursorConfig, {
+            instanceId: customInstanceId,
+            resolveSettings,
+          });
+        }),
+      ).pipe(
+        Layer.provideMerge(ServerSettingsService.layerTest()),
+        Layer.provideMerge(
+          ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3code-cursor-adapter-custom-instance-",
+          }),
+        ),
+        Layer.provideMerge(NodeServices.layer),
+      );
+
+      return Effect.gen(function* () {
+        const adapter = yield* CursorAdapter;
+        const serverSettings = yield* ServerSettingsService;
+        const threadId = ThreadId.make("cursor-fast-mode-custom-instance");
+        const tempDir = yield* Effect.promise(() => mkdtemp(path.join(os.tmpdir(), "cursor-acp-")));
+        const requestLogPath = path.join(tempDir, "requests.ndjson");
+        const argvLogPath = path.join(tempDir, "argv.txt");
+        yield* Effect.promise(() => writeFile(requestLogPath, "", "utf8"));
+        const wrapperPath = yield* Effect.promise(() =>
+          makeProbeWrapper(requestLogPath, argvLogPath),
+        );
+        yield* serverSettings.updateSettings({
+          providers: { cursor: { binaryPath: wrapperPath } },
+        });
+
+        yield* adapter.startSession({
+          threadId,
+          provider: ProviderDriverKind.make("cursor"),
+          cwd: process.cwd(),
+          runtimeMode: "full-access",
+          modelSelection: {
+            instanceId: customInstanceId,
+            model: "composer-2",
+          },
+        });
+
+        yield* adapter.sendTurn({
+          threadId,
+          input: "first turn with fast mode",
+          attachments: [],
+          modelSelection: {
+            ...createModelSelection(ProviderInstanceId.make("cursor"), "composer-2", [
+              { id: "fastMode", value: true },
+            ]),
+            instanceId: customInstanceId,
+          },
+        });
+
+        const requests = yield* Effect.promise(() => readJsonLines(requestLogPath));
+        const fastConfigRequests = requests.filter(
+          (entry) =>
+            entry.method === "session/set_config_option" &&
+            (entry.params as Record<string, unknown> | undefined)?.configId === "fast",
+        );
+        assert.isAbove(
+          fastConfigRequests.length,
+          0,
+          "fast mode should apply when instance id matches the adapter binding",
+        );
+        const lastFastConfig = fastConfigRequests[fastConfigRequests.length - 1];
+        assert.equal((lastFastConfig?.params as Record<string, unknown>)?.value, "true");
+
+        yield* adapter.stopSession(threadId);
+      }).pipe(Effect.provide(customAdapterLayer));
+    },
   );
 });

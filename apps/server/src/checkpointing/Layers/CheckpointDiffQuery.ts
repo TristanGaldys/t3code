@@ -8,11 +8,7 @@ import { Effect, Layer, Option, Schema } from "effect";
 
 import { ProjectionSnapshotQuery } from "../../orchestration/Services/ProjectionSnapshotQuery.ts";
 import { CheckpointInvariantError, CheckpointUnavailableError } from "../Errors.ts";
-import {
-  checkpointRefForThreadTurnRoot,
-  PRIMARY_WORKSPACE_ROOT_ID,
-  resolveThreadWorkspaceRoots,
-} from "../Utils.ts";
+import { checkpointRefForThreadTurn } from "../Utils.ts";
 import { CheckpointStore } from "../Services/CheckpointStore.ts";
 import {
   CheckpointDiffQuery,
@@ -28,6 +24,7 @@ const make = Effect.gen(function* () {
   const getTurnDiff: CheckpointDiffQueryShape["getTurnDiff"] = Effect.fn("getTurnDiff")(
     function* (input) {
       const operation = "CheckpointDiffQuery.getTurnDiff";
+      const ignoreWhitespace = input.ignoreWhitespace ?? true;
 
       if (input.fromTurnCount === input.toTurnCount) {
         const emptyDiff: OrchestrationGetTurnDiffResultType = {
@@ -67,92 +64,76 @@ const make = Effect.gen(function* () {
         });
       }
 
-      const workspaceRoots = resolveThreadWorkspaceRoots({
-        thread: threadContext.value,
-        projects: [
-          {
-            id: threadContext.value.projectId,
-            workspaceRoot: threadContext.value.workspaceRoot,
-          },
-        ],
-      });
-      if (workspaceRoots.length === 0) {
+      const workspaceCwd = threadContext.value.worktreePath ?? threadContext.value.workspaceRoot;
+      if (!workspaceCwd) {
         return yield* new CheckpointInvariantError({
           operation,
           detail: `Workspace path missing for thread '${input.threadId}' when computing turn diff.`,
         });
       }
 
-      const checkpointRoots = yield* Effect.filter(
-        workspaceRoots,
-        (root) =>
-          root.access === "editable"
-            ? checkpointStore.isGitRepository(root.path)
-            : Effect.succeed(false),
-        { concurrency: 1 },
-      );
-      if (checkpointRoots.length === 0) {
+      const fromCheckpointRef =
+        input.fromTurnCount === 0
+          ? checkpointRefForThreadTurn(input.threadId, 0)
+          : threadContext.value.checkpoints.find(
+              (checkpoint) => checkpoint.checkpointTurnCount === input.fromTurnCount,
+            )?.checkpointRef;
+      if (!fromCheckpointRef) {
         return yield* new CheckpointUnavailableError({
           threadId: input.threadId,
-          turnCount: input.toTurnCount,
-          detail: "No editable git workspace roots are available for this thread.",
+          turnCount: input.fromTurnCount,
+          detail: `Checkpoint ref is unavailable for turn ${input.fromTurnCount}.`,
         });
       }
 
-      const diffs = yield* Effect.forEach(
-        checkpointRoots,
-        (root) =>
-          Effect.gen(function* () {
-            const rootId = root.id ?? PRIMARY_WORKSPACE_ROOT_ID;
-            const fromCheckpointRef = checkpointRefForThreadTurnRoot(
-              input.threadId,
-              rootId,
-              input.fromTurnCount,
-            );
-            const toCheckpointRef = checkpointRefForThreadTurnRoot(
-              input.threadId,
-              rootId,
-              input.toTurnCount,
-            );
-            const [fromExists, toExists] = yield* Effect.all(
-              [
-                checkpointStore.hasCheckpointRef({
-                  cwd: root.path,
-                  checkpointRef: fromCheckpointRef,
-                }),
-                checkpointStore.hasCheckpointRef({
-                  cwd: root.path,
-                  checkpointRef: toCheckpointRef,
-                }),
-              ],
-              { concurrency: "unbounded" },
-            );
+      const toCheckpointRef = threadContext.value.checkpoints.find(
+        (checkpoint) => checkpoint.checkpointTurnCount === input.toTurnCount,
+      )?.checkpointRef;
+      if (!toCheckpointRef) {
+        return yield* new CheckpointUnavailableError({
+          threadId: input.threadId,
+          turnCount: input.toTurnCount,
+          detail: `Checkpoint ref is unavailable for turn ${input.toTurnCount}.`,
+        });
+      }
 
-            if (!fromExists) {
-              return yield* new CheckpointUnavailableError({
-                threadId: input.threadId,
-                turnCount: input.fromTurnCount,
-                detail: `Filesystem checkpoint is unavailable for ${root.label} at turn ${input.fromTurnCount}.`,
-              });
-            }
-            if (!toExists) {
-              return yield* new CheckpointUnavailableError({
-                threadId: input.threadId,
-                turnCount: input.toTurnCount,
-                detail: `Filesystem checkpoint is unavailable for ${root.label} at turn ${input.toTurnCount}.`,
-              });
-            }
-
-            return yield* checkpointStore.diffCheckpoints({
-              cwd: root.path,
-              fromCheckpointRef,
-              toCheckpointRef,
-              fallbackFromToHead: false,
-            });
+      const [fromExists, toExists] = yield* Effect.all(
+        [
+          checkpointStore.hasCheckpointRef({
+            cwd: workspaceCwd,
+            checkpointRef: fromCheckpointRef,
           }),
-        { concurrency: 1 },
+          checkpointStore.hasCheckpointRef({
+            cwd: workspaceCwd,
+            checkpointRef: toCheckpointRef,
+          }),
+        ],
+        { concurrency: "unbounded" },
       );
-      const diff = diffs.filter((entry) => entry.length > 0).join("\n");
+
+      if (!fromExists) {
+        return yield* new CheckpointUnavailableError({
+          threadId: input.threadId,
+          turnCount: input.fromTurnCount,
+          detail: `Filesystem checkpoint is unavailable for turn ${input.fromTurnCount}.`,
+        });
+      }
+
+      if (!toExists) {
+        return yield* new CheckpointUnavailableError({
+          threadId: input.threadId,
+          turnCount: input.toTurnCount,
+          detail: `Filesystem checkpoint is unavailable for turn ${input.toTurnCount}.`,
+        });
+      }
+
+      const diff = yield* checkpointStore.diffCheckpoints({
+        cwd: workspaceCwd,
+        fromCheckpointRef,
+        toCheckpointRef,
+        fallbackFromToHead: false,
+        ignoreWhitespace,
+      });
 
       const turnDiff: OrchestrationGetTurnDiffResultType = {
         threadId: input.threadId,
@@ -178,6 +159,7 @@ const make = Effect.gen(function* () {
       threadId: input.threadId,
       fromTurnCount: 0,
       toTurnCount: input.toTurnCount,
+      ignoreWhitespace: input.ignoreWhitespace ?? true,
     }).pipe(Effect.map((result): OrchestrationGetFullThreadDiffResult => result));
 
   return {

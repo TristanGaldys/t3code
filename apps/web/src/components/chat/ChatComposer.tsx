@@ -5,19 +5,18 @@ import type {
   ProjectEntry,
   ProviderApprovalDecision,
   ProviderInteractionMode,
-  ProviderKind,
   ResolvedKeybindingsConfig,
   RuntimeMode,
   ScopedThreadRef,
   ServerProvider,
-  ThreadWorkspaceRoot,
   ThreadId,
   TurnId,
 } from "@t3tools/contracts";
 import {
+  ProviderDriverKind,
+  ProviderInstanceId,
   PROVIDER_SEND_TURN_MAX_ATTACHMENTS,
   PROVIDER_SEND_TURN_MAX_IMAGE_BYTES,
-  WorkspaceRootId,
 } from "@t3tools/contracts";
 import { createModelSelection, normalizeModelSlug } from "@t3tools/shared/model";
 import {
@@ -31,7 +30,7 @@ import {
   useRef,
   useState,
 } from "react";
-import { useQueries } from "@tanstack/react-query";
+import { useQuery } from "@tanstack/react-query";
 import { useDebouncedValue } from "@tanstack/react-pacer";
 import { projectSearchEntriesQueryOptions } from "~/lib/projectReactQuery";
 import {
@@ -80,7 +79,7 @@ import {
 import { ContextWindowMeter } from "./ContextWindowMeter";
 import { buildExpandedImagePreview, type ExpandedImagePreview } from "./ExpandedImagePreview";
 import { basenameOfPath } from "../../vscode-icons";
-import { cn, newCommandId, randomUUID } from "~/lib/utils";
+import { cn, randomUUID } from "~/lib/utils";
 import { Separator } from "../ui/separator";
 import { Button } from "../ui/button";
 import { Select, SelectItem, SelectPopup, SelectTrigger, SelectValue } from "../ui/select";
@@ -89,25 +88,22 @@ import { toastManager } from "../ui/toast";
 import {
   BotIcon,
   CircleAlertIcon,
-  FolderIcon,
-  FolderPlusIcon,
   ListTodoIcon,
   type LucideIcon,
   LockIcon,
   LockOpenIcon,
   PenLineIcon,
-  StarIcon,
   XIcon,
 } from "lucide-react";
-import { Menu, MenuItem, MenuPopup, MenuSeparator as MenuDivider, MenuTrigger } from "../ui/menu";
-import { readEnvironmentApi } from "../../environmentApi";
-import { readLocalApi } from "../../localApi";
 import { proposedPlanTitle } from "../../proposedPlan";
+import { getProviderInteractionModeToggle } from "../../providerModels";
 import {
-  getProviderInteractionModeToggle,
-  getProviderModels,
-  resolveSelectableProvider,
-} from "../../providerModels";
+  deriveProviderInstanceEntries,
+  resolveProviderDriverKindForInstanceSelection,
+  sortProviderInstanceEntries,
+  type ProviderInstanceEntry,
+} from "../../providerInstances";
+import { type AppModelOption, getAppModelOptionsForInstance } from "../../modelSelection";
 import type { UnifiedSettings } from "@t3tools/contracts/settings";
 import type { SessionPhase, Thread } from "../../types";
 import type { PendingUserInputDraftAnswer } from "../../pendingUserInput";
@@ -115,6 +111,7 @@ import type { PendingApproval, PendingUserInput } from "../../session-logic";
 import { deriveLatestContextWindowSnapshot } from "../../lib/contextWindow";
 import { formatProviderSkillDisplayName } from "../../providerSkillPresentation";
 import { searchProviderSkills } from "../../providerSkillSearch";
+import { useMediaQuery } from "../../hooks/useMediaQuery";
 
 const IMAGE_SIZE_LIMIT_LABEL = `${Math.round(PROVIDER_SEND_TURN_MAX_IMAGE_BYTES / (1024 * 1024))}MB`;
 
@@ -142,206 +139,13 @@ const runtimeModeConfig: Record<
 const runtimeModeOptions = Object.keys(runtimeModeConfig) as RuntimeMode[];
 const COMPOSER_PATH_QUERY_DEBOUNCE_MS = 120;
 const EMPTY_PROJECT_ENTRIES: ProjectEntry[] = [];
-
-interface ComposerWorkspaceRoot extends ThreadWorkspaceRoot {
-  isPrimary?: boolean;
-}
-
-function WorkspaceFoldersControl(props: {
-  thread: Thread | undefined;
-  primaryPath: string | null;
-  onAttachedRootsChange: (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => Promise<void> | void;
-}) {
-  const { thread, primaryPath, onAttachedRootsChange } = props;
-  const attachedRoots = useMemo(
-    () => thread?.attachedWorkspaceRoots ?? [],
-    [thread?.attachedWorkspaceRoots],
-  );
-  const [openRootId, setOpenRootId] = useState<string | null>(null);
-  const roots = useMemo<ComposerWorkspaceRoot[]>(
-    () => [
-      ...(primaryPath
-        ? [
-            {
-              id: WorkspaceRootId.make("primary"),
-              label: basenameOfPath(primaryPath),
-              path: primaryPath,
-              access: "editable" as const,
-              createdAt: thread?.createdAt ?? new Date(0).toISOString(),
-              isPrimary: true,
-            },
-          ]
-        : []),
-      ...attachedRoots,
-    ],
-    [attachedRoots, primaryPath, thread?.createdAt],
-  );
-
-  const dispatchRoots = useCallback(
-    async (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => {
-      if (!thread) return;
-      await onAttachedRootsChange(nextRoots);
-    },
-    [onAttachedRootsChange, thread],
-  );
-
-  const addFolder = useCallback(async () => {
-    const api = readLocalApi();
-    const pickedPath = await api?.dialogs.pickFolder({ initialPath: primaryPath ?? "" });
-    if (!pickedPath) return;
-    const normalizedPickedPath = pickedPath.trim();
-    if (
-      attachedRoots.some((root) => root.path.toLowerCase() === normalizedPickedPath.toLowerCase())
-    ) {
-      return;
-    }
-    await dispatchRoots([
-      ...attachedRoots,
-      {
-        id: WorkspaceRootId.make(`root:${randomUUID()}`),
-        label: basenameOfPath(normalizedPickedPath).slice(0, 64),
-        path: normalizedPickedPath,
-        access: "reference",
-        createdAt: new Date().toISOString(),
-      },
-    ]);
-  }, [attachedRoots, dispatchRoots, primaryPath]);
-
-  const updateRootAccess = useCallback(
-    async (root: ThreadWorkspaceRoot, nextAccess: ThreadWorkspaceRoot["access"]) => {
-      await dispatchRoots(
-        attachedRoots.map((entry) =>
-          entry.id === root.id ? { ...entry, access: nextAccess } : entry,
-        ),
-      );
-    },
-    [attachedRoots, dispatchRoots],
-  );
-
-  const toggleRootAccess = useCallback(
-    async (root: ThreadWorkspaceRoot) => {
-      setOpenRootId(null);
-      await updateRootAccess(root, root.access === "editable" ? "reference" : "editable");
-    },
-    [updateRootAccess],
-  );
-
-  const removeRoot = useCallback(
-    async (root: ThreadWorkspaceRoot) => {
-      setOpenRootId(null);
-      await dispatchRoots(attachedRoots.filter((entry) => entry.id !== root.id));
-    },
-    [attachedRoots, dispatchRoots],
-  );
-
-  if (!thread || roots.length === 0) {
-    return null;
-  }
-
-  const renderRootChip = (root: ComposerWorkspaceRoot) => {
-    const status = root.isPrimary
-      ? {
-          label: "Primary workspace folder",
-          Icon: StarIcon,
-          iconClass: "text-muted-foreground",
-        }
-      : root.access === "editable"
-        ? {
-            label: "Editable workspace folder",
-            Icon: PenLineIcon,
-            iconClass: "text-muted-foreground",
-          }
-        : {
-            label: "Reference workspace folder",
-            Icon: LockIcon,
-            iconClass: "text-muted-foreground",
-          };
-    const StatusIcon = status.Icon;
-
-    return (
-      <Menu
-        key={root.id}
-        open={openRootId === root.id}
-        onOpenChange={(open) => setOpenRootId(open ? root.id : null)}
-      >
-        <MenuTrigger
-          render={
-            <button
-              type="button"
-              className={cn(
-                "inline-flex max-w-72 min-w-0 items-center gap-1.5 rounded-md border border-border/70 bg-card/80 px-2 py-1 text-left shadow-sm hover:bg-accent focus-visible:ring-2 focus-visible:ring-ring",
-              )}
-              aria-label={`${status.label}: ${root.label}`}
-              title={status.label}
-            />
-          }
-        >
-          <FolderIcon className="size-3.5 shrink-0 text-muted-foreground" />
-          <span className="min-w-0 truncate font-medium text-foreground">
-            {basenameOfPath(root.label || root.path)}
-          </span>
-          <span
-            className={cn(
-              "inline-flex size-4 shrink-0 items-center justify-center",
-              status.iconClass,
-            )}
-          >
-            <StatusIcon aria-hidden="true" className="size-3" />
-            <span className="sr-only">{status.label}</span>
-          </span>
-        </MenuTrigger>
-        <MenuPopup align="start">
-          <div className="flex items-center justify-between gap-4 px-2 py-1.5 text-foreground text-xs">
-            <div className="flex min-w-0 items-center gap-2">
-              <StatusIcon aria-hidden="true" className="size-3.5 shrink-0 text-muted-foreground" />
-              <span>
-                {root.isPrimary ? "Primary" : root.access === "editable" ? "Editable" : "Reference"}
-              </span>
-            </div>
-            {!root.isPrimary ? (
-              <button
-                type="button"
-                className="shrink-0 rounded border border-border/70 px-2 py-0.5 text-muted-foreground hover:bg-accent hover:text-foreground"
-                onClick={() => toggleRootAccess(root)}
-              >
-                Switch to {root.access === "editable" ? "reference" : "editable"}
-              </button>
-            ) : null}
-          </div>
-          <MenuDivider />
-          <div className="max-w-80 whitespace-normal break-all px-2 py-1.5 text-muted-foreground text-xs">
-            {root.path}
-          </div>
-          {!root.isPrimary ? (
-            <>
-              <MenuDivider />
-              <MenuItem onClick={() => removeRoot(root)}>Remove folder</MenuItem>
-            </>
-          ) : null}
-        </MenuPopup>
-      </Menu>
-    );
-  };
-
-  return (
-    <div className="mb-2 flex min-w-0 flex-wrap items-center gap-1.5 px-3 text-xs sm:px-4">
-      {roots.map(renderRootChip)}
-      {attachedRoots.length < 8 ? (
-        <Button
-          type="button"
-          variant="ghost"
-          size="sm"
-          className="inline-flex h-auto min-h-0 items-center gap-1.5 rounded-md border border-border/70 bg-card/80 px-2 py-1 shadow-sm hover:bg-accent"
-          onClick={addFolder}
-          aria-label="Add workspace folder"
-          title="Add workspace folder"
-        >
-          <FolderPlusIcon className="size-3.5" />
-        </Button>
-      ) : null}
-    </div>
-  );
-}
+const COMPOSER_FLOATING_LAYER_SELECTOR = [
+  '[data-slot="popover-popup"]',
+  '[data-slot="menu-popup"]',
+  '[data-slot="select-popup"]',
+  '[data-slot="combobox-popup"]',
+  '[data-slot="autocomplete-popup"]',
+].join(",");
 
 const extendReplacementRangeForTrailingSpace = (
   text: string,
@@ -370,6 +174,10 @@ const terminalContextIdListsEqual = (
   ids: ReadonlyArray<string>,
 ): boolean =>
   contexts.length === ids.length && contexts.every((context, index) => context.id === ids[index]);
+
+function isInsideComposerFloatingLayer(element: Element): boolean {
+  return element.closest(COMPOSER_FLOATING_LAYER_SELECTOR) !== null;
+}
 
 const ComposerFooterModeControls = memo(function ComposerFooterModeControls(props: {
   showInteractionModeToggle: boolean;
@@ -493,7 +301,9 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
   promptHasText: boolean;
   isSendBusy: boolean;
   isConnecting: boolean;
+  isEnvironmentUnavailable: boolean;
   hasSendableContent: boolean;
+  preserveComposerFocusOnPointerDown?: boolean;
   onPreviousPendingQuestion: () => void;
   onInterrupt: () => void;
   onImplementPlanInNewThread: () => void;
@@ -512,8 +322,10 @@ const ComposerFooterPrimaryActions = memo(function ComposerFooterPrimaryActions(
         promptHasText={props.promptHasText}
         isSendBusy={props.isSendBusy}
         isConnecting={props.isConnecting}
+        isEnvironmentUnavailable={props.isEnvironmentUnavailable}
         isPreparingWorktree={props.isPreparingWorktree}
         hasSendableContent={props.hasSendableContent}
+        preserveComposerFocusOnPointerDown={props.preserveComposerFocusOnPointerDown ?? false}
         onPreviousPendingQuestion={props.onPreviousPendingQuestion}
         onInterrupt={props.onInterrupt}
         onImplementPlanInNewThread={props.onImplementPlanInNewThread}
@@ -554,7 +366,7 @@ export interface ChatComposerHandle {
     selectedPromptEffort: string | null;
     selectedModelOptionsForDispatch: unknown;
     selectedModelSelection: ModelSelection;
-    selectedProvider: ProviderKind;
+    selectedProvider: ProviderDriverKind;
     selectedModel: string;
     selectedProviderModels: ReadonlyArray<ServerProvider["models"][number]>;
   };
@@ -583,6 +395,10 @@ export interface ChatComposerProps {
   isConnecting: boolean;
   isSendBusy: boolean;
   isPreparingWorktree: boolean;
+  environmentUnavailable: {
+    readonly label: string;
+    readonly connectionState: "connecting" | "disconnected" | "error";
+  } | null;
 
   // Pending approvals / inputs
   activePendingApproval: PendingApproval | null;
@@ -593,7 +409,7 @@ export interface ChatComposerProps {
     isLastQuestion: boolean;
     canAdvance: boolean;
     customAnswer: string;
-    activeQuestion: { id: string } | null;
+    activeQuestion: { id: string; multiSelect?: boolean | undefined } | null;
   } | null;
   activePendingResolvedAnswers: Record<string, unknown> | null;
   activePendingIsResponding: boolean;
@@ -614,7 +430,7 @@ export interface ChatComposerProps {
   interactionMode: ProviderInteractionMode;
 
   // Provider / model
-  lockedProvider: ProviderKind | null;
+  lockedProvider: ProviderDriverKind | null;
   providerStatuses: ServerProvider[];
   activeProjectDefaultModelSelection: ModelSelection | null | undefined;
   activeThreadModelSelection: ModelSelection | null | undefined;
@@ -657,7 +473,7 @@ export interface ChatComposerProps {
     cursorAdjacentToMention: boolean,
   ) => void;
 
-  onProviderModelSelect: (provider: ProviderKind, model: string) => void;
+  onProviderModelSelect: (instanceId: ProviderInstanceId, model: string) => void;
   toggleInteractionMode: () => void;
   handleRuntimeModeChange: (mode: RuntimeMode) => void;
   handleInteractionModeChange: (mode: ProviderInteractionMode) => void;
@@ -684,12 +500,13 @@ export const ChatComposer = memo(
       activeThreadId,
       activeThreadEnvironmentId: _activeThreadEnvironmentId,
       activeThread,
-      isServerThread,
-      isLocalDraftThread,
+      isServerThread: _isServerThread,
+      isLocalDraftThread: _isLocalDraftThread,
       phase,
       isConnecting,
       isSendBusy,
       isPreparingWorktree,
+      environmentUnavailable,
       activePendingApproval,
       pendingApprovals,
       pendingUserInputs,
@@ -770,34 +587,138 @@ export const ChatComposer = memo(
       (store) => store.syncPersistedAttachments,
     );
     const getComposerDraft = useComposerDraftStore((store) => store.getComposerDraft);
-    const setDraftThreadContext = useComposerDraftStore((store) => store.setDraftThreadContext);
 
     // ------------------------------------------------------------------
     // Model state
     // ------------------------------------------------------------------
+    // Instance-aware projection of the wire provider list. One entry per
+    // configured instance (default built-in + any custom `providerInstances.*`),
+    // sorted default-first per driver kind for a stable picker order.
+    const providerInstanceEntries = useMemo<ReadonlyArray<ProviderInstanceEntry>>(
+      () => sortProviderInstanceEntries(deriveProviderInstanceEntries(providerStatuses)),
+      [providerStatuses],
+    );
     const selectedProviderByThreadId = composerDraft.activeProvider ?? null;
     const threadProvider =
-      activeThreadModelSelection?.provider ?? activeProjectDefaultModelSelection?.provider ?? null;
+      activeThread?.session?.providerInstanceId ??
+      activeThreadModelSelection?.instanceId ??
+      activeProjectDefaultModelSelection?.instanceId ??
+      null;
+    const explicitSelectedInstanceId = selectedProviderByThreadId ?? threadProvider;
 
-    const unlockedSelectedProvider = resolveSelectableProvider(
-      providerStatuses,
-      selectedProviderByThreadId ?? threadProvider ?? "codex",
-    );
-    const selectedProvider: ProviderKind = lockedProvider ?? unlockedSelectedProvider;
+    const unlockedSelectedProvider =
+      resolveProviderDriverKindForInstanceSelection(
+        providerInstanceEntries,
+        providerStatuses,
+        explicitSelectedInstanceId,
+      ) ?? ProviderDriverKind.make("codex");
+    const selectedProvider: ProviderDriverKind = lockedProvider ?? unlockedSelectedProvider;
+    const lockedContinuationGroupKey = useMemo((): string | null => {
+      if (!lockedProvider || !activeThread) return null;
+      const lockedInstanceId =
+        activeThread.session?.providerInstanceId ?? activeThreadModelSelection?.instanceId;
+      if (!lockedInstanceId) return null;
+      return (
+        providerInstanceEntries.find((entry) => entry.instanceId === lockedInstanceId)
+          ?.continuationGroupKey ?? null
+      );
+    }, [
+      activeThread,
+      activeThreadModelSelection?.instanceId,
+      lockedProvider,
+      providerInstanceEntries,
+    ]);
+
+    // Resolve which configured instance the composer is currently targeting.
+    // Priority:
+    //   1. The composer draft's `activeProvider` — the user's unsaved pick
+    //      from the model picker (must win, otherwise the UI appears to
+    //      ignore picker selections).
+    //   2. Thread's persisted instance id (server-side saved selection).
+    //   3. Project default's instance id.
+    //   4. First enabled entry matching the current driver kind.
+    //   5. First enabled entry overall / default instance for the kind.
+    //
+    const selectedInstanceId = useMemo<ProviderInstanceId>(() => {
+      const candidates: Array<string | null | undefined> = [
+        composerDraft.activeProvider,
+        activeThread?.session?.providerInstanceId,
+        activeThreadModelSelection?.instanceId,
+        activeProjectDefaultModelSelection?.instanceId,
+      ];
+      for (const candidate of candidates) {
+        if (!candidate) continue;
+        const match = providerInstanceEntries.find(
+          (entry) => entry.instanceId === candidate && entry.enabled,
+        );
+        if (match) {
+          // When locked to a specific driver kind, ignore persisted instance
+          // ids from a different kind or continuation group.
+          if (lockedProvider && match.driverKind !== lockedProvider) continue;
+          if (
+            lockedContinuationGroupKey &&
+            match.continuationGroupKey !== lockedContinuationGroupKey
+          ) {
+            continue;
+          }
+          return match.instanceId;
+        }
+      }
+      if (explicitSelectedInstanceId) {
+        return ProviderInstanceId.make(explicitSelectedInstanceId);
+      }
+      const byKind = providerInstanceEntries.find(
+        (entry) =>
+          entry.enabled &&
+          entry.driverKind === selectedProvider &&
+          (!lockedContinuationGroupKey ||
+            entry.continuationGroupKey === lockedContinuationGroupKey),
+      );
+      if (byKind) return byKind.instanceId;
+      const anyEnabled = providerInstanceEntries.find((entry) => entry.enabled);
+      return (
+        anyEnabled?.instanceId ??
+        providerInstanceEntries[0]?.instanceId ??
+        activeThreadModelSelection?.instanceId ??
+        activeProjectDefaultModelSelection?.instanceId ??
+        ProviderInstanceId.make("codex")
+      );
+    }, [
+      activeProjectDefaultModelSelection?.instanceId,
+      activeThread?.session?.providerInstanceId,
+      activeThreadModelSelection?.instanceId,
+      composerDraft.activeProvider,
+      explicitSelectedInstanceId,
+      lockedContinuationGroupKey,
+      lockedProvider,
+      providerInstanceEntries,
+      selectedProvider,
+    ]);
 
     const { modelOptions: composerModelOptions, selectedModel } = useEffectiveComposerModelState({
       threadRef: composerDraftTarget,
       providers: providerStatuses,
       selectedProvider,
+      selectedInstanceId,
       threadModelSelection: activeThreadModelSelection,
       projectModelSelection: activeProjectDefaultModelSelection,
       settings,
     });
 
-    const selectedProviderModels = getProviderModels(providerStatuses, selectedProvider);
+    // Resolve the active instance's snapshot by `instanceId` so a custom
+    // instance gets its own slash commands, skills, and model list — not
+    // the first snapshot for the same driver kind.
+    const selectedProviderEntry = useMemo(
+      () => providerInstanceEntries.find((entry) => entry.instanceId === selectedInstanceId),
+      [providerInstanceEntries, selectedInstanceId],
+    );
     const selectedProviderStatus = useMemo(
-      () => providerStatuses.find((provider) => provider.provider === selectedProvider),
-      [providerStatuses, selectedProvider],
+      () => selectedProviderEntry?.snapshot ?? null,
+      [selectedProviderEntry],
+    );
+    const selectedProviderModels = useMemo<ReadonlyArray<ServerProvider["models"][number]>>(
+      () => selectedProviderEntry?.models ?? [],
+      [selectedProviderEntry],
     );
 
     const composerProviderState = useMemo(
@@ -824,30 +745,30 @@ export const ChatComposer = memo(
       [providerStatuses, selectedProvider],
     );
     const selectedModelSelection = useMemo<ModelSelection>(
-      () => createModelSelection(selectedProvider, selectedModel, selectedModelOptionsForDispatch),
-      [selectedModel, selectedModelOptionsForDispatch, selectedProvider],
+      () =>
+        createModelSelection(selectedInstanceId, selectedModel, selectedModelOptionsForDispatch),
+      [selectedInstanceId, selectedModel, selectedModelOptionsForDispatch],
     );
     const selectedModelForPicker = selectedModel;
-    const modelOptionsByProvider = useMemo<
-      Record<ProviderKind, ReadonlyArray<ServerProvider["models"][number]>>
-    >(
-      () => ({
-        codex: providerStatuses.find((provider) => provider.provider === "codex")?.models ?? [],
-        claudeAgent:
-          providerStatuses.find((provider) => provider.provider === "claudeAgent")?.models ?? [],
-        opencode:
-          providerStatuses.find((provider) => provider.provider === "opencode")?.models ?? [],
-        cursor: providerStatuses.find((provider) => provider.provider === "cursor")?.models ?? [],
-        kimi: providerStatuses.find((provider) => provider.provider === "kimi")?.models ?? [],
-      }),
-      [providerStatuses],
-    );
+    // Instance-keyed option list so the picker can show each configured
+    // instance (built-in + custom) as a first-class sidebar entry. The
+    // options are server-reported models plus that exact instance's
+    // configured custom models; selected slugs are not injected into lists.
+    const modelOptionsByInstance = useMemo<
+      ReadonlyMap<ProviderInstanceId, ReadonlyArray<AppModelOption>>
+    >(() => {
+      const out = new Map<ProviderInstanceId, ReadonlyArray<AppModelOption>>();
+      for (const entry of providerInstanceEntries) {
+        out.set(entry.instanceId, getAppModelOptionsForInstance(settings, entry));
+      }
+      return out;
+    }, [providerInstanceEntries, settings]);
     const selectedModelForPickerWithCustomFallback = useMemo(() => {
-      const currentOptions = modelOptionsByProvider[selectedProvider];
+      const currentOptions = modelOptionsByInstance.get(selectedInstanceId) ?? [];
       return currentOptions.some((option) => option.slug === selectedModelForPicker)
         ? selectedModelForPicker
         : (normalizeModelSlug(selectedModelForPicker, selectedProvider) ?? selectedModelForPicker);
-    }, [modelOptionsByProvider, selectedModelForPicker, selectedProvider]);
+    }, [modelOptionsByInstance, selectedInstanceId, selectedModelForPicker, selectedProvider]);
 
     // ------------------------------------------------------------------
     // Context window
@@ -874,17 +795,25 @@ export const ChatComposer = memo(
     const [isComposerFooterCompact, setIsComposerFooterCompact] = useState(false);
     const [isComposerPrimaryActionsCompact, setIsComposerPrimaryActionsCompact] = useState(false);
     const [isComposerModelPickerOpen, setIsComposerModelPickerOpen] = useState(false);
+    const [isComposerFocused, setIsComposerFocused] = useState(false);
+    const isMobileViewport = useMediaQuery("max-sm");
+    const isComposerCollapsedMobile = isMobileViewport && !isComposerFocused;
 
     // ------------------------------------------------------------------
     // Refs
     // ------------------------------------------------------------------
     const composerEditorRef = useRef<ComposerPromptEditorHandle>(null);
     const composerFormRef = useRef<HTMLFormElement>(null);
+    const composerSurfaceRef = useRef<HTMLDivElement>(null);
     const composerFormHeightRef = useRef(0);
     const composerSelectLockRef = useRef(false);
     const composerMenuOpenRef = useRef(false);
     const composerMenuItemsRef = useRef<ComposerCommandItem[]>([]);
     const activeComposerMenuItemRef = useRef<ComposerCommandItem | null>(null);
+    const composerBlurFrameRef = useRef<number | null>(null);
+    const mobileComposerExpandFrameRef = useRef<number | null>(null);
+    const mobileComposerExpandReleaseFrameRef = useRef<number | null>(null);
+    const mobileComposerExpandInFlightRef = useRef(false);
     const dragDepthRef = useRef(0);
 
     // ------------------------------------------------------------------
@@ -912,59 +841,27 @@ export const ChatComposer = memo(
       (debouncerState) => ({ isPending: debouncerState.isPending }),
     );
     const effectivePathQuery = pathTriggerQuery.length > 0 ? debouncedPathQuery : "";
-    const workspaceSearchRoots = useMemo<ComposerWorkspaceRoot[]>(
-      () => [
-        ...(gitCwd
-          ? [
-              {
-                id: WorkspaceRootId.make("primary"),
-                label: basenameOfPath(gitCwd),
-                path: gitCwd,
-                access: "editable" as const,
-                createdAt: activeThread?.createdAt ?? new Date(0).toISOString(),
-                isPrimary: true,
-              },
-            ]
-          : []),
-        ...(activeThread?.attachedWorkspaceRoots ?? []),
-      ],
-      [activeThread?.attachedWorkspaceRoots, activeThread?.createdAt, gitCwd],
+    const workspaceEntriesQuery = useQuery(
+      projectSearchEntriesQueryOptions({
+        environmentId,
+        cwd: gitCwd,
+        query: effectivePathQuery,
+        enabled: isPathTrigger,
+        limit: 80,
+      }),
     );
-    const workspaceEntryQueries = useQueries({
-      queries: workspaceSearchRoots.map((root) =>
-        projectSearchEntriesQueryOptions({
-          environmentId,
-          cwd: root.path,
-          query: effectivePathQuery,
-          enabled: isPathTrigger,
-          limit: 80,
-        }),
-      ),
-    });
-    const workspaceEntries = useMemo(
-      () =>
-        workspaceEntryQueries.flatMap((query, index) => {
-          const root = workspaceSearchRoots[index];
-          if (!root) return [];
-          return (query.data?.entries ?? EMPTY_PROJECT_ENTRIES).map((entry) => ({
-            entry,
-            root,
-          }));
-        }),
-      [workspaceEntryQueries, workspaceSearchRoots],
-    );
+    const workspaceEntries = workspaceEntriesQuery.data?.entries ?? EMPTY_PROJECT_ENTRIES;
 
     const composerMenuItems = useMemo<ComposerCommandItem[]>(() => {
       if (!composerTrigger) return [];
       if (composerTrigger.kind === "path") {
-        return workspaceEntries.map(({ entry, root }) => ({
-          id: `path:${root.id}:${entry.kind}:${entry.path}`,
+        return workspaceEntries.map((entry) => ({
+          id: `path:${entry.kind}:${entry.path}`,
           type: "path",
-          path: root.isPrimary ? entry.path : `${root.path}/${entry.path}`,
+          path: entry.path,
           pathKind: entry.kind,
           label: basenameOfPath(entry.path),
-          description: `${root.label}/${entry.parentPath ?? ""}`,
-          rootLabel: root.label,
+          description: entry.parentPath ?? "",
         }));
       }
       if (composerTrigger.kind === "slash-command") {
@@ -1061,6 +958,8 @@ export const ChatComposer = memo(
       isComposerApprovalState ||
       pendingUserInputs.length > 0 ||
       (showPlanFollowUpPrompt && activeProposedPlan !== null);
+    const showCollapsedMobilePromptRow =
+      isComposerCollapsedMobile && !isComposerApprovalState && pendingUserInputs.length === 0;
 
     const composerFooterHasWideActions = showPlanFollowUpPrompt || activePendingProgress !== null;
     const showPlanSidebarToggle = Boolean(activePlan || sidebarProposedPlan || planSidebarOpen);
@@ -1090,7 +989,8 @@ export const ChatComposer = memo(
     const isComposerMenuLoading =
       composerTriggerKind === "path" &&
       ((pathTriggerQuery.length > 0 && composerPathQueryDebouncer.state.isPending) ||
-        workspaceEntryQueries.some((query) => query.isLoading || query.isFetching));
+        workspaceEntriesQuery.isLoading ||
+        workspaceEntriesQuery.isFetching);
     const composerMenuEmptyState = useMemo(() => {
       if (composerTriggerKind === "skill") {
         return "No skills found. Try / to browse provider commands.";
@@ -1152,6 +1052,11 @@ export const ChatComposer = memo(
           : null,
       [activePendingIsResponding, activePendingProgress, activePendingResolvedAnswers],
     );
+    const collapsedComposerPrimaryActionDisabled =
+      phase === "running" || isSendBusy || isConnecting || !composerSendState.hasSendableContent;
+    const collapsedComposerPrimaryActionLabel = "Send message";
+    const showMobilePendingAnswerActions =
+      isMobileViewport && !isComposerCollapsedMobile && pendingPrimaryAction !== null;
 
     // ------------------------------------------------------------------
     // Prompt helpers
@@ -1681,6 +1586,69 @@ export const ChatComposer = memo(
       [composerHighlightedItemId, composerMenuItems],
     );
 
+    const blurMobileComposerAfterSend = useCallback(() => {
+      if (!isMobileViewport) return;
+      if (composerBlurFrameRef.current !== null) {
+        window.cancelAnimationFrame(composerBlurFrameRef.current);
+        composerBlurFrameRef.current = null;
+      }
+      const activeElement = document.activeElement;
+      if (activeElement instanceof HTMLElement) {
+        activeElement.blur();
+      }
+      setIsComposerFocused(false);
+    }, [isMobileViewport]);
+
+    const shouldBlurMobileComposerOnSubmit = useCallback(() => {
+      if (!isMobileViewport) return false;
+      if (isSendBusy || isConnecting || phase === "running") return false;
+      if (activePendingProgress) {
+        return activePendingProgress.isLastQuestion && Boolean(activePendingResolvedAnswers);
+      }
+      return showPlanFollowUpPrompt || composerSendState.hasSendableContent;
+    }, [
+      activePendingProgress,
+      activePendingResolvedAnswers,
+      composerSendState.hasSendableContent,
+      isConnecting,
+      isMobileViewport,
+      isSendBusy,
+      phase,
+      showPlanFollowUpPrompt,
+    ]);
+
+    const submitComposer = useCallback(
+      (event?: { preventDefault: () => void }) => {
+        onSend(event);
+        if (shouldBlurMobileComposerOnSubmit()) {
+          blurMobileComposerAfterSend();
+        }
+      },
+      [blurMobileComposerAfterSend, onSend, shouldBlurMobileComposerOnSubmit],
+    );
+    const expandMobileComposer = useCallback(() => {
+      if (composerBlurFrameRef.current !== null) {
+        window.cancelAnimationFrame(composerBlurFrameRef.current);
+        composerBlurFrameRef.current = null;
+      }
+      if (mobileComposerExpandFrameRef.current !== null) {
+        window.cancelAnimationFrame(mobileComposerExpandFrameRef.current);
+      }
+      if (mobileComposerExpandReleaseFrameRef.current !== null) {
+        window.cancelAnimationFrame(mobileComposerExpandReleaseFrameRef.current);
+      }
+      mobileComposerExpandInFlightRef.current = true;
+      setIsComposerFocused(true);
+      mobileComposerExpandFrameRef.current = window.requestAnimationFrame(() => {
+        mobileComposerExpandFrameRef.current = null;
+        composerEditorRef.current?.focusAtEnd();
+        mobileComposerExpandReleaseFrameRef.current = window.requestAnimationFrame(() => {
+          mobileComposerExpandReleaseFrameRef.current = null;
+          mobileComposerExpandInFlightRef.current = false;
+        });
+      });
+    }, []);
+
     // ------------------------------------------------------------------
     // Callbacks: command key
     // ------------------------------------------------------------------
@@ -1711,7 +1679,7 @@ export const ChatComposer = memo(
         }
       }
       if (key === "Enter" && !event.shiftKey) {
-        void onSend();
+        submitComposer();
         return true;
       }
       return false;
@@ -1815,41 +1783,56 @@ export const ChatComposer = memo(
       addComposerImages(files);
       focusComposer();
     };
-    const handleWorkspaceRootsChange = useCallback(
-      async (nextRoots: ReadonlyArray<ThreadWorkspaceRoot>) => {
-        if (!activeThread) return;
-        if (isLocalDraftThread) {
-          setDraftThreadContext(composerDraftTarget, {
-            attachedWorkspaceRoots: nextRoots,
-          });
-          return;
-        }
-        if (!isServerThread) return;
-        const api = readEnvironmentApi(environmentId);
-        if (!api) return;
-        await api.orchestration.dispatchCommand({
-          type: "thread.workspace-roots.set",
-          commandId: newCommandId(),
-          threadId: activeThread.id,
-          attachedWorkspaceRoots: nextRoots,
-          createdAt: new Date().toISOString(),
-        });
-      },
-      [
-        activeThread,
-        composerDraftTarget,
-        environmentId,
-        isLocalDraftThread,
-        isServerThread,
-        setDraftThreadContext,
-      ],
-    );
     const handleInterruptPrimaryAction = useCallback(() => {
       void onInterrupt();
     }, [onInterrupt]);
     const handleImplementPlanInNewThreadPrimaryAction = useCallback(() => {
       void onImplementPlanInNewThread();
     }, [onImplementPlanInNewThread]);
+    const scheduleComposerCollapseCheck = useCallback(() => {
+      if (!isMobileViewport) {
+        return;
+      }
+      if (mobileComposerExpandInFlightRef.current) {
+        return;
+      }
+      if (composerBlurFrameRef.current !== null) {
+        window.cancelAnimationFrame(composerBlurFrameRef.current);
+      }
+      composerBlurFrameRef.current = window.requestAnimationFrame(() => {
+        composerBlurFrameRef.current = null;
+        if (mobileComposerExpandInFlightRef.current) {
+          return;
+        }
+        const composerSurface = composerSurfaceRef.current;
+        const activeElement = document.activeElement;
+        if (activeElement instanceof Element && isInsideComposerFloatingLayer(activeElement)) {
+          return;
+        }
+        if (
+          composerSurface &&
+          activeElement instanceof Node &&
+          composerSurface.contains(activeElement)
+        ) {
+          return;
+        }
+        setIsComposerFocused(false);
+      });
+    }, [isMobileViewport]);
+
+    useEffect(() => {
+      return () => {
+        if (composerBlurFrameRef.current !== null) {
+          window.cancelAnimationFrame(composerBlurFrameRef.current);
+        }
+        if (mobileComposerExpandFrameRef.current !== null) {
+          window.cancelAnimationFrame(mobileComposerExpandFrameRef.current);
+        }
+        if (mobileComposerExpandReleaseFrameRef.current !== null) {
+          window.cancelAnimationFrame(mobileComposerExpandReleaseFrameRef.current);
+        }
+      };
+    }, []);
 
     // ------------------------------------------------------------------
     // Imperative handle
@@ -1963,16 +1946,10 @@ export const ChatComposer = memo(
     return (
       <form
         ref={composerFormRef}
-        onSubmit={onSend}
+        onSubmit={submitComposer}
         className="mx-auto w-full min-w-0 max-w-208"
         data-chat-composer-form="true"
       >
-        <WorkspaceFoldersControl
-          thread={activeThread}
-          primaryPath={gitCwd}
-          onAttachedRootsChange={handleWorkspaceRootsChange}
-        />
-
         <div
           className={cn(
             "group rounded-[22px] p-px transition-colors duration-200",
@@ -1984,21 +1961,83 @@ export const ChatComposer = memo(
           onDrop={onComposerDrop}
         >
           <div
+            ref={composerSurfaceRef}
+            data-chat-composer-mobile-collapsed={isComposerCollapsedMobile ? "true" : "false"}
             className={cn(
               "rounded-[20px] border bg-card transition-colors duration-200 has-focus-visible:border-ring/45",
               isDragOverComposer ? "border-primary/70 bg-accent/30" : "border-border",
+              environmentUnavailable ? "opacity-75" : null,
               composerProviderState.composerSurfaceClassName,
             )}
+            onFocusCapture={(event) => {
+              const activeElement = event.target;
+              if (
+                isComposerCollapsedMobile &&
+                activeElement instanceof HTMLElement &&
+                activeElement.closest('[data-chat-composer-collapsed-controls="true"]')
+              ) {
+                return;
+              }
+              if (composerBlurFrameRef.current !== null) {
+                window.cancelAnimationFrame(composerBlurFrameRef.current);
+                composerBlurFrameRef.current = null;
+              }
+              setIsComposerFocused(true);
+            }}
+            onBlurCapture={() => {
+              scheduleComposerCollapseCheck();
+            }}
           >
-            {activePendingApproval ? (
-              <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
+            {!isComposerCollapsedMobile &&
+              (activePendingApproval ? (
+                <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
+                  <ComposerPendingApprovalPanel
+                    approval={activePendingApproval}
+                    pendingCount={pendingApprovals.length}
+                  />
+                </div>
+              ) : pendingUserInputs.length > 0 ? (
+                <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
+                  <ComposerPendingUserInputPanel
+                    pendingUserInputs={pendingUserInputs}
+                    respondingRequestIds={respondingRequestIds}
+                    answers={activePendingDraftAnswers}
+                    questionIndex={activePendingQuestionIndex}
+                    onToggleOption={onSelectActivePendingUserInputOption}
+                    onAdvance={onAdvanceActivePendingUserInput}
+                  />
+                </div>
+              ) : showPlanFollowUpPrompt && activeProposedPlan ? (
+                <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
+                  <ComposerPlanFollowUpBanner
+                    key={activeProposedPlan.id}
+                    planTitle={proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null}
+                  />
+                </div>
+              ) : null)}
+
+            {isComposerCollapsedMobile && activePendingApproval ? (
+              <div
+                className="rounded-t-[19px] border-b border-border/65 bg-muted/20"
+                data-chat-composer-collapsed-controls="true"
+              >
                 <ComposerPendingApprovalPanel
                   approval={activePendingApproval}
                   pendingCount={pendingApprovals.length}
                 />
+                <div className="flex flex-wrap items-center justify-end gap-2 px-3 pb-3 sm:px-4">
+                  <ComposerPendingApprovalActions
+                    requestId={activePendingApproval.requestId}
+                    isResponding={respondingRequestIds.includes(activePendingApproval.requestId)}
+                    onRespondToApproval={onRespondToApproval}
+                  />
+                </div>
               </div>
-            ) : pendingUserInputs.length > 0 ? (
-              <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
+            ) : isComposerCollapsedMobile && pendingUserInputs.length > 0 ? (
+              <div
+                className="rounded-t-[19px] border-b border-border/65 bg-muted/20"
+                data-chat-composer-collapsed-controls="true"
+              >
                 <ComposerPendingUserInputPanel
                   pendingUserInputs={pendingUserInputs}
                   respondingRequestIds={respondingRequestIds}
@@ -2007,13 +2046,92 @@ export const ChatComposer = memo(
                   onToggleOption={onSelectActivePendingUserInputOption}
                   onAdvance={onAdvanceActivePendingUserInput}
                 />
+                <div className="px-3 pb-3 sm:px-4">
+                  <div
+                    data-chat-composer-mobile-pending-compact="true"
+                    className={cn(
+                      "flex min-w-0 items-center gap-2 rounded-lg border border-border/55 bg-background/55 p-1.5 pl-3 transition-colors hover:bg-background/80",
+                      !activePendingProgress?.activeQuestion?.multiSelect && "p-0",
+                    )}
+                  >
+                    <button
+                      type="button"
+                      className={cn(
+                        "min-w-0 flex-1 truncate bg-transparent py-1.5 text-left text-sm",
+                        activePendingProgress?.customAnswer
+                          ? "text-foreground"
+                          : "text-muted-foreground/60",
+                        !activePendingProgress?.activeQuestion?.multiSelect && "px-3 py-2",
+                      )}
+                      onPointerDown={(event) => event.preventDefault()}
+                      onClick={expandMobileComposer}
+                      aria-label="Write custom answer"
+                    >
+                      {activePendingProgress?.customAnswer || "Write custom answer"}
+                    </button>
+                    {activePendingProgress?.activeQuestion?.multiSelect ? (
+                      <ComposerPrimaryActions
+                        compact
+                        pendingAction={pendingPrimaryAction}
+                        isRunning={false}
+                        showPlanFollowUpPrompt={false}
+                        promptHasText={false}
+                        isSendBusy={isSendBusy}
+                        isConnecting={isConnecting}
+                        isEnvironmentUnavailable={environmentUnavailable !== null}
+                        isPreparingWorktree={false}
+                        hasSendableContent={false}
+                        preserveComposerFocusOnPointerDown
+                        onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
+                        onInterrupt={handleInterruptPrimaryAction}
+                        onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryAction}
+                      />
+                    ) : null}
+                  </div>
+                </div>
               </div>
-            ) : showPlanFollowUpPrompt && activeProposedPlan ? (
-              <div className="rounded-t-[19px] border-b border-border/65 bg-muted/20">
-                <ComposerPlanFollowUpBanner
-                  key={activeProposedPlan.id}
-                  planTitle={proposedPlanTitle(activeProposedPlan.planMarkdown) ?? null}
-                />
+            ) : null}
+
+            {showCollapsedMobilePromptRow ? (
+              <div className="flex items-center justify-between gap-2 px-3 py-2">
+                <button
+                  type="button"
+                  className={cn(
+                    "min-w-0 flex-1 truncate bg-transparent p-0 text-left text-[14px] focus:outline-none",
+                    (activePendingProgress ? activePendingProgress.customAnswer : prompt.trim())
+                      ? "text-foreground"
+                      : "text-muted-foreground/35",
+                  )}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={expandMobileComposer}
+                  aria-label="Expand composer"
+                >
+                  {activePendingProgress
+                    ? activePendingProgress.customAnswer ||
+                      "Type your own answer, or leave this blank to use the selected option"
+                    : prompt.trim() || "Ask anything..."}
+                </button>
+                <button
+                  type="button"
+                  className="flex size-8 shrink-0 items-center justify-center rounded-full bg-primary/90 text-primary-foreground disabled:opacity-30"
+                  disabled={collapsedComposerPrimaryActionDisabled}
+                  aria-label={collapsedComposerPrimaryActionLabel}
+                  onPointerDown={(event) => event.preventDefault()}
+                  onClick={(event) => {
+                    event.stopPropagation();
+                    submitComposer();
+                  }}
+                >
+                  <svg width="16" height="16" viewBox="0 0 16 16" fill="none" aria-hidden="true">
+                    <path
+                      d="M8 3L8 13M8 3L4 7M8 3L12 7"
+                      stroke="currentColor"
+                      strokeWidth="2"
+                      strokeLinecap="round"
+                      strokeLinejoin="round"
+                    />
+                  </svg>
+                </button>
               </div>
             ) : null}
 
@@ -2021,6 +2139,7 @@ export const ChatComposer = memo(
               className={cn(
                 "relative px-3 pb-2 sm:px-4",
                 hasComposerHeader ? "pt-2.5 sm:pt-3" : "pt-3.5 sm:pt-4",
+                isComposerCollapsedMobile && "hidden",
               )}
             >
               {composerMenuOpen && !isComposerApprovalState && (
@@ -2042,7 +2161,8 @@ export const ChatComposer = memo(
                 </div>
               )}
 
-              {!isComposerApprovalState &&
+              {!isComposerCollapsedMobile &&
+                !isComposerApprovalState &&
                 pendingUserInputs.length === 0 &&
                 composerImages.length > 0 && (
                   <div className="mb-3 flex flex-wrap gap-2">
@@ -2109,43 +2229,80 @@ export const ChatComposer = memo(
                   </div>
                 )}
 
-              <ComposerPromptEditor
-                ref={composerEditorRef}
-                value={
-                  isComposerApprovalState
-                    ? ""
-                    : activePendingProgress
-                      ? activePendingProgress.customAnswer
-                      : prompt
-                }
-                cursor={composerCursor}
-                terminalContexts={
-                  !isComposerApprovalState && pendingUserInputs.length === 0
-                    ? composerTerminalContexts
-                    : []
-                }
-                skills={selectedProviderStatus?.skills ?? []}
-                onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
-                onChange={onPromptChange}
-                onCommandKeyDown={onComposerCommandKey}
-                onPaste={onComposerPaste}
-                placeholder={
-                  isComposerApprovalState
-                    ? (activePendingApproval?.detail ?? "Resolve this approval request to continue")
-                    : activePendingProgress
-                      ? "Type your own answer, or leave this blank to use the selected option"
-                      : showPlanFollowUpPrompt && activeProposedPlan
-                        ? "Add feedback to refine the plan, or leave this blank to implement it"
-                        : phase === "disconnected"
-                          ? "Ask for follow-up changes or attach images"
-                          : "Ask anything, @tag files/folders, or use / to show available commands"
-                }
-                disabled={isConnecting || isComposerApprovalState}
-              />
+              <div className="relative">
+                <ComposerPromptEditor
+                  ref={composerEditorRef}
+                  value={
+                    isComposerApprovalState
+                      ? ""
+                      : activePendingProgress
+                        ? activePendingProgress.customAnswer
+                        : prompt
+                  }
+                  cursor={composerCursor}
+                  terminalContexts={
+                    !isComposerApprovalState && pendingUserInputs.length === 0
+                      ? composerTerminalContexts
+                      : []
+                  }
+                  skills={selectedProviderStatus?.skills ?? []}
+                  {...(showMobilePendingAnswerActions ? { className: "max-sm:pb-11" } : {})}
+                  onRemoveTerminalContext={removeComposerTerminalContextFromDraft}
+                  onChange={onPromptChange}
+                  onCommandKeyDown={onComposerCommandKey}
+                  onPaste={onComposerPaste}
+                  placeholder={
+                    isComposerApprovalState
+                      ? (activePendingApproval?.detail ??
+                        "Resolve this approval request to continue")
+                      : activePendingProgress
+                        ? "Type your own answer, or leave this blank to use the selected option"
+                        : showPlanFollowUpPrompt && activeProposedPlan
+                          ? "Add feedback to refine the plan, or leave this blank to implement it"
+                          : environmentUnavailable
+                            ? `${environmentUnavailable.label} is ${
+                                environmentUnavailable.connectionState === "connecting"
+                                  ? "connecting"
+                                  : "disconnected"
+                              }`
+                            : phase === "disconnected"
+                              ? "Ask for follow-up changes or attach images"
+                              : "Ask anything, @tag files/folders, or use / to show available commands"
+                  }
+                  disabled={
+                    isConnecting ||
+                    isComposerApprovalState ||
+                    (environmentUnavailable !== null && activePendingProgress === null)
+                  }
+                />
+                {showMobilePendingAnswerActions ? (
+                  <div
+                    data-chat-composer-mobile-pending-actions="true"
+                    className="absolute bottom-0 right-0 flex justify-end"
+                  >
+                    <ComposerPrimaryActions
+                      compact
+                      pendingAction={pendingPrimaryAction}
+                      isRunning={false}
+                      showPlanFollowUpPrompt={false}
+                      promptHasText={false}
+                      isSendBusy={isSendBusy}
+                      isConnecting={isConnecting}
+                      isEnvironmentUnavailable={environmentUnavailable !== null}
+                      isPreparingWorktree={false}
+                      hasSendableContent={false}
+                      preserveComposerFocusOnPointerDown
+                      onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
+                      onInterrupt={handleInterruptPrimaryAction}
+                      onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryAction}
+                    />
+                  </div>
+                ) : null}
+              </div>
             </div>
 
             {/* Bottom toolbar */}
-            {activePendingApproval ? (
+            {isComposerCollapsedMobile ? null : activePendingApproval ? (
               <div className="flex items-center justify-end gap-2 px-2.5 pb-2.5 sm:px-3 sm:pb-3">
                 <ComposerPendingApprovalActions
                   requestId={activePendingApproval.requestId}
@@ -2160,17 +2317,19 @@ export const ChatComposer = memo(
                 className={cn(
                   "flex min-w-0 flex-nowrap items-center justify-between gap-2 overflow-visible px-2.5 pb-2.5 sm:px-3 sm:pb-3",
                   isComposerFooterCompact ? "gap-1.5" : "gap-2 sm:gap-0",
+                  showMobilePendingAnswerActions && "hidden sm:flex",
                 )}
               >
                 <div className="-m-1 flex min-w-0 flex-1 items-center gap-1 overflow-x-auto p-1 [scrollbar-width:none] [&::-webkit-scrollbar]:hidden">
                   <ProviderModelPicker
                     compact={isComposerFooterCompact}
-                    provider={selectedProvider}
+                    activeInstanceId={selectedInstanceId}
                     model={selectedModelForPickerWithCustomFallback}
                     lockedProvider={lockedProvider}
-                    providers={providerStatuses}
+                    lockedContinuationGroupKey={lockedContinuationGroupKey}
+                    instanceEntries={providerInstanceEntries}
                     keybindings={keybindings}
-                    modelOptionsByProvider={modelOptionsByProvider}
+                    modelOptionsByInstance={modelOptionsByInstance}
                     terminalOpen={terminalOpen}
                     open={isComposerModelPickerOpen}
                     {...(composerProviderState.modelPickerIconClassName
@@ -2182,7 +2341,7 @@ export const ChatComposer = memo(
                     onOpenChange={(open) => {
                       setIsComposerModelPickerOpen(open);
                     }}
-                    onProviderModelChange={onProviderModelSelect}
+                    onInstanceModelChange={onProviderModelSelect}
                   />
 
                   {isComposerFooterCompact ? (
@@ -2245,8 +2404,10 @@ export const ChatComposer = memo(
                     promptHasText={prompt.trim().length > 0}
                     isSendBusy={isSendBusy}
                     isConnecting={isConnecting}
+                    isEnvironmentUnavailable={environmentUnavailable !== null}
                     isPreparingWorktree={isPreparingWorktree}
                     hasSendableContent={composerSendState.hasSendableContent}
+                    preserveComposerFocusOnPointerDown={isMobileViewport}
                     onPreviousPendingQuestion={onPreviousActivePendingUserInputQuestion}
                     onInterrupt={handleInterruptPrimaryAction}
                     onImplementPlanInNewThread={handleImplementPlanInNewThreadPrimaryAction}
