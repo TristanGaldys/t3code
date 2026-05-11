@@ -14,6 +14,7 @@ import {
   type ScopedProjectRef,
   type ScopedThreadRef,
   ThreadId,
+  ThreadWorkspaceRoot,
 } from "@t3tools/contracts";
 import {
   parseScopedProjectKey,
@@ -178,6 +179,7 @@ const PersistedDraftThreadState = Schema.Struct({
   interactionMode: ProviderInteractionMode,
   branch: Schema.NullOr(Schema.String),
   worktreePath: Schema.NullOr(Schema.String),
+  attachedWorkspaceRoots: Schema.optional(Schema.Array(ThreadWorkspaceRoot)),
   envMode: DraftThreadEnvModeSchema,
   promotedTo: Schema.optionalKey(
     Schema.NullOr(
@@ -247,6 +249,7 @@ export interface DraftSessionState {
   interactionMode: ProviderInteractionMode;
   branch: string | null;
   worktreePath: string | null;
+  attachedWorkspaceRoots?: ThreadWorkspaceRoot[] | undefined;
   envMode: DraftThreadEnvMode;
   promotedTo?: ScopedThreadRef | null;
 }
@@ -1186,6 +1189,9 @@ function createDraftThreadState(
       options?.interactionMode ?? existingThread?.interactionMode ?? DEFAULT_INTERACTION_MODE,
     branch: nextBranch,
     worktreePath: nextWorktreePath,
+    ...(projectChanged || !existingThread?.attachedWorkspaceRoots?.length
+      ? {}
+      : { attachedWorkspaceRoots: [...existingThread.attachedWorkspaceRoots] }),
     envMode:
       options?.envMode ??
       (nextWorktreePath
@@ -1223,6 +1229,8 @@ function draftThreadsEqual(left: DraftThreadState | undefined, right: DraftThrea
     left.interactionMode === right.interactionMode &&
     left.branch === right.branch &&
     left.worktreePath === right.worktreePath &&
+    JSON.stringify(left.attachedWorkspaceRoots ?? []) ===
+      JSON.stringify(right.attachedWorkspaceRoots ?? []) &&
     left.envMode === right.envMode &&
     scopedThreadRefsEqual(left.promotedTo, right.promotedTo)
   );
@@ -1924,6 +1932,9 @@ function toHydratedDraftThreadState(
     interactionMode: persistedDraftThread.interactionMode,
     branch: persistedDraftThread.branch,
     worktreePath: persistedDraftThread.worktreePath,
+    ...(persistedDraftThread.attachedWorkspaceRoots?.length
+      ? { attachedWorkspaceRoots: [...persistedDraftThread.attachedWorkspaceRoots] }
+      : {}),
     envMode: persistedDraftThread.envMode,
     promotedTo: persistedDraftThread.promotedTo
       ? scopeThreadRef(

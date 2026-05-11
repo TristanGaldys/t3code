@@ -633,6 +633,7 @@ export const ModelPickerContent = memo(function ModelPickerContent(props: {
                       showNewBadge={isModelPickerNewModel(model.driverKind, model.slug)}
                       jumpLabel={modelJumpLabelByKey.get(modelKey) ?? null}
                       onToggleFavorite={() => toggleFavorite(model.instanceId, model.slug)}
+                      onSelectModel={() => handleModelSelect(model.slug, model.instanceId)}
                     />
                   );
                 })}

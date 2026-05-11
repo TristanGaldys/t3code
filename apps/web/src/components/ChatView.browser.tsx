@@ -357,6 +357,7 @@ function createSnapshotForTargetUser(options: {
         runtimeMode: "full-access",
         branch: "main",
         worktreePath: null,
+        attachedWorkspaceRoots: [],
         latestTurn: null,
         createdAt: NOW_ISO,
         updatedAt: NOW_ISO,
@@ -422,6 +423,7 @@ function addThreadToSnapshot(
         runtimeMode: "full-access",
         branch: "main",
         worktreePath: null,
+        attachedWorkspaceRoots: [],
         latestTurn: null,
         createdAt: NOW_ISO,
         updatedAt: NOW_ISO,
@@ -455,6 +457,7 @@ function toShellThread(thread: OrchestrationReadModel["threads"][number]) {
     interactionMode: thread.interactionMode,
     branch: thread.branch,
     worktreePath: thread.worktreePath,
+    attachedWorkspaceRoots: [...thread.attachedWorkspaceRoots],
     latestTurn: thread.latestTurn,
     createdAt: thread.createdAt,
     updatedAt: thread.updatedAt,
@@ -757,6 +760,7 @@ function createSnapshotWithSecondaryProject(options?: {
           runtimeMode: "full-access",
           branch: "release/docs-portal",
           worktreePath: null,
+          attachedWorkspaceRoots: [],
           latestTurn: null,
           createdAt: isoAt(30),
           updatedAt: isoAt(31),
@@ -789,6 +793,7 @@ function createSnapshotWithSecondaryProject(options?: {
           runtimeMode: "full-access",
           branch: "release/docs-archive",
           worktreePath: null,
+          attachedWorkspaceRoots: [],
           latestTurn: null,
           createdAt: isoAt(24),
           updatedAt: isoAt(25),
@@ -4144,7 +4149,7 @@ describe("ChatView timeline estimator parity (full app)", () => {
             ],
           ),
         },
-        activeProvider: "claudeAgent",
+        activeProvider: ProviderInstanceId.make("claudeAgent"),
       });
     } finally {
       await mounted.cleanup();
@@ -4163,7 +4168,8 @@ describe("ChatView timeline estimator parity (full app)", () => {
           ...nextFixture.serverConfig,
           providers: [
             {
-              provider: "codex",
+              driver: ProviderDriverKind.make("codex"),
+              instanceId: ProviderInstanceId.make("codex"),
               enabled: true,
               installed: true,
               version: "0.116.0",
@@ -4182,7 +4188,8 @@ describe("ChatView timeline estimator parity (full app)", () => {
               skills: [],
             },
             {
-              provider: "kimi",
+              driver: ProviderDriverKind.make("kimi"),
+              instanceId: ProviderInstanceId.make("kimi"),
               displayName: "Kimi",
               enabled: true,
               installed: true,
@@ -4230,9 +4237,12 @@ describe("ChatView timeline estimator parity (full app)", () => {
       await vi.waitFor(() => {
         expect(composerDraftFor(draftId)).toMatchObject({
           modelSelectionByProvider: {
-            kimi: createModelSelection("kimi", "kimi-for-coding"),
+            [ProviderInstanceId.make("kimi")]: createModelSelection(
+              ProviderInstanceId.make("kimi"),
+              "kimi-for-coding",
+            ),
           },
-          activeProvider: "kimi",
+          activeProvider: ProviderInstanceId.make("kimi"),
         });
         const nextTrigger = document.querySelector<HTMLElement>(
           '[data-chat-provider-model-picker="true"]',

@@ -126,9 +126,9 @@ describe("ProviderSessionStartInput", () => {
       },
     });
     expect(parsed.provider).toBe("kimi");
-    expect(parsed.modelSelection?.provider).toBe("kimi");
+    expect(parsed.modelSelection?.instanceId).toBe("kimi");
     expect(parsed.modelSelection?.model).toBe("kimi-for-coding");
-    if (parsed.modelSelection?.provider === "kimi") {
+    if (parsed.modelSelection?.instanceId === "kimi") {
       expect(getOptionValue(parsed.modelSelection.options, "reasoning")).toBe("medium");
     }
   });

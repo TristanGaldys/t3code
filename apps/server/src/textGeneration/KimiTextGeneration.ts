@@ -17,10 +17,7 @@ import {
   sanitizePrTitle,
   sanitizeThreadTitle,
 } from "./TextGenerationUtils.ts";
-import {
-  applyKimiAcpModelSelection,
-  makeKimiAcpRuntime,
-} from "../provider/acp/KimiAcpSupport.ts";
+import { applyKimiAcpModelSelection, makeKimiAcpRuntime } from "../provider/acp/KimiAcpSupport.ts";
 
 const KIMI_TIMEOUT_MS = 180_000;
 
